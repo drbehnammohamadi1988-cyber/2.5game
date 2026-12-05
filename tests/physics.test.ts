@@ -5,6 +5,7 @@ import {
   DASH_DURATION,
   DASH_SPEED,
   FIXED_TIMESTEP,
+  GROUND_ACCEL,
   HITSTOP_DURATION,
   JUMP_BUFFER_TIME,
   JUMP_VELOCITY,
@@ -13,6 +14,7 @@ import {
   POGO_LANTERN_1,
   POGO_VELOCITY,
   TRAINING_DUMMY,
+  TURN_SKID_DURATION,
 } from '../src/constants';
 import { PhysicsWorld } from '../src/PhysicsWorld';
 import { PlayerController, UnifiedInputFrame } from '../src/PlayerController';
@@ -295,5 +297,34 @@ describe('LACUNA 120Hz Physics & Combat Solver', () => {
 
       expect(dummyHits).toBe(1);
     }
+  });
+
+  it('triggers a weighty turn-around skid when reversing at full run speed', () => {
+    const physics = setupArenaPhysics();
+    const player = new PlayerController(physics, null);
+    player.state.x = -10;
+    player.state.y = 0;
+    player.state.isGrounded = true;
+
+    // Accelerate right to full run speed (5.31 units/s at 52 units/s²)
+    expect(GROUND_ACCEL).toBe(52.0);
+    for (let i = 0; i < 30; i++) {
+      player.stepFixed(FIXED_TIMESTEP, { ...EMPTY_INPUT, moveX: 1 }, []);
+    }
+    expect(player.state.vx).toBeCloseTo(MAX_RUN_SPEED, 3);
+    expect(player.turnSkidTimer).toBe(0);
+
+    // Reverse input left -> should enter 0.08s turn-around skid and brake sharply
+    player.stepFixed(FIXED_TIMESTEP, { ...EMPTY_INPUT, moveX: -1 }, []);
+    expect(player.turnSkidTimer).toBeCloseTo(TURN_SKID_DURATION, 3);
+    expect(player.facing).toBe(-1);
+    expect(player.state.vx).toBeGreaterThan(0);
+
+    // After skid completes & reverse accel runs, reaches -MAX_RUN_SPEED cleanly
+    for (let i = 0; i < 40; i++) {
+      player.stepFixed(FIXED_TIMESTEP, { ...EMPTY_INPUT, moveX: -1 }, []);
+    }
+    expect(player.turnSkidTimer).toBe(0);
+    expect(player.state.vx).toBeCloseTo(-MAX_RUN_SPEED, 3);
   });
 });

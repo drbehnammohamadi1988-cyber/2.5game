@@ -19,10 +19,12 @@ export const PLAYER_SPAWN_Y = 0.0;
 
 /** Horizontal Movement */
 export const MAX_RUN_SPEED = 5.31; // 340px/s
-export const GROUND_ACCEL = 65.0; // units/s²
-export const GROUND_DECEL = 75.0; // units/s²
+export const GROUND_ACCEL = 52.0; // units/s²
+export const GROUND_DECEL = 64.0; // units/s²
 export const AIR_ACCEL = 45.0; // units/s²
 export const AIR_DECEL = 45.0; // units/s²
+export const TURN_SKID_DURATION = 0.08; // 80ms turn-around skid window
+export const TURN_SKID_SPEED_THRESHOLD = MAX_RUN_SPEED * 0.72;
 
 /** Jump & Gravity (Target: 3.125 units / 200px height in 0.36s apex) */
 export const BASE_GRAVITY = 48.23; // units/s²
@@ -61,12 +63,13 @@ export const CAMERA_SHAKE_DECAY = 18.0;
 /** Visual Palette */
 export const PALETTE = {
   INK_BLACK: 0x08080a,
+  INK_SILHOUETTE: 0x060608,
   MIST_BG: 0xcfd4d8,
   FOG_DENSITY: 0.032,
   PORCELAIN: 0xf2efe9,
   GOLD_CRACK: 0xe5b84b,
-  NAVY_CAPE: 0x161b2e,
-  NAVY_CAPE_EDGE: 0x354061,
+  NAVY_CAPE: 0x111524,
+  NAVY_CAPE_EDGE: 0x8c929d,
   LANTERN_AMBER: 0xffaa44,
   FAR_ARCH_GRAY: 0x8d949c,
   MID_STONE_GRAY: 0x3a3f46,

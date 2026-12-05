@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  MAX_RUN_SPEED,
   PALETTE,
   SLASH_ARC_DURATION,
   SLASH_RANGE,
@@ -15,27 +16,55 @@ export interface PlayerVisualState {
   facing: 1 | -1;
   isGrounded: boolean;
   isDashing: boolean;
+  isSkidding: boolean;
   isSlashing: boolean;
   slashDirection: SlashDirection;
   slashTimer: number;
+  landingImpactSpeed: number;
 }
 
-interface InkDrip {
+interface LegRig {
+  hipPivot: THREE.Group;
+  kneePivot: THREE.Group;
+}
+
+interface CapeVerletNode {
+  pos: THREE.Vector3;
+  prev: THREE.Vector3;
+}
+
+interface InkParticle {
   active: boolean;
   x: number;
   y: number;
   z: number;
   vx: number;
   vy: number;
+  vz: number;
+  gravity: number;
+  drag: number;
   age: number;
   maxAge: number;
-  baseScale: number;
+  scaleX: number;
+  scaleY: number;
   phase: number;
 }
 
+interface GroundRipple {
+  mesh: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+  active: boolean;
+  age: number;
+  maxAge: number;
+  maxScale: number;
+}
+
 interface AfterimageGhost {
-  mesh: THREE.Group;
-  materials: THREE.MeshBasicMaterial[];
+  group: THREE.Group;
+  bodyMat: THREE.MeshBasicMaterial;
+  maskMat: THREE.MeshBasicMaterial;
+  capeMat: THREE.MeshBasicMaterial;
+  capeGeo: THREE.BufferGeometry;
   age: number;
   maxAge: number;
   active: boolean;
@@ -47,6 +76,10 @@ interface ActiveSlashArc {
   age: number;
   duration: number;
   active: boolean;
+  originX: number;
+  originY: number;
+  direction: SlashDirection;
+  splatterTimer: number;
 }
 
 const SLASH_VERTEX_SHADER = /* glsl */ `
@@ -64,6 +97,7 @@ const SLASH_FRAGMENT_SHADER = /* glsl */ `
   uniform float uProgress;
   uniform float uSeed;
   uniform vec3 uInkColor;
+  uniform vec3 uTrimColor;
   uniform vec3 uHighlightColor;
   uniform vec3 uGoldColor;
 
@@ -71,7 +105,7 @@ const SLASH_FRAGMENT_SHADER = /* glsl */ `
   varying float vRadial;
 
   float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
+    p = fract(p * vec2(127.1, 311.7));
     p += dot(p, p + 45.32);
     return fract(p.x * p.y);
   }
@@ -90,98 +124,208 @@ const SLASH_FRAGMENT_SHADER = /* glsl */ `
   float fbm(vec2 p) {
     float v = 0.0;
     float amp = 0.5;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
       v += amp * noise(p);
-      p *= 2.07;
+      p *= 2.09;
       amp *= 0.5;
     }
     return v;
   }
 
   void main() {
-    // u goes 0 -> 1 along the sweep direction; v goes 0 (inner) -> 1 (outer edge)
-    float head = clamp(uProgress * 1.35, 0.0, 1.25);
-    float tail = clamp((uProgress - 0.18) * 1.45, 0.0, 1.15);
+    float head = clamp(uProgress * 1.42, 0.0, 1.32);
+    float tail = clamp((uProgress - 0.16) * 1.48, 0.0, 1.18);
 
-    // Taper thickness at both ends of crescent
-    float tipTaper = sin(vUv.x * 3.14159265);
-    float radialMask = smoothstep(0.02, 0.22, vRadial) * (1.0 - smoothstep(0.75, 1.0, vRadial));
+    // Jagged edge perturbation along the calligraphy stroke arc
+    float jaggedOuter = fbm(vec2(vUv.x * 16.0 + uSeed, 2.3 + uSeed));
+    float jaggedInner = fbm(vec2(vUv.x * 12.0 + uSeed * 1.7, 7.1));
+    float radialCenter = vRadial + (jaggedOuter - 0.5) * 0.22;
 
-    // Bristle streaks stretched along the stroke arc
-    float bristle = fbm(vec2(vUv.x * 5.0 + uSeed, vRadial * 18.0 + uSeed * 3.1));
-    float dryBrush = smoothstep(0.24 + uProgress * 0.42, 0.72, bristle + tipTaper * 0.48);
+    float tipTaper = pow(sin(vUv.x * 3.14159265), 0.72);
+    float radialMask =
+      smoothstep(0.02 + jaggedInner * 0.14, 0.24, radialCenter) *
+      (1.0 - smoothstep(0.68 - jaggedOuter * 0.15, 0.98, radialCenter));
 
-    // Leading edge sweep & trailing dissolve
-    float leadMask = 1.0 - smoothstep(head - 0.14, head + 0.03, vUv.x);
-    float tailDissolve = smoothstep(tail - 0.28 + bristle * 0.22, tail + 0.08, vUv.x);
+    // Layered calligraphy bristle streaks & dry-brush gaps
+    float bristleFine = fbm(vec2(vUv.x * 6.5 + uSeed, vRadial * 26.0 + uSeed * 2.9));
+    float bristleCoarse = fbm(vec2(vUv.x * 3.2 - uSeed, vRadial * 10.0));
+    float dryBrush = smoothstep(
+      0.20 + uProgress * 0.44,
+      0.70,
+      bristleFine * 0.68 + bristleCoarse * 0.32 + tipTaper * 0.46
+    );
+
+    float leadMask = 1.0 - smoothstep(head - 0.14, head + 0.02, vUv.x);
+    float tailDissolve = smoothstep(tail - 0.30 + bristleFine * 0.26, tail + 0.07, vUv.x);
 
     float alpha = tipTaper * radialMask * dryBrush * leadMask * tailDissolve;
-    if (alpha < 0.04) discard;
+    if (alpha < 0.035) discard;
 
-    // Bright porcelain & gold leading glint on outer rim during early sweep
-    float outerRim = smoothstep(0.66, 0.92, vRadial) * (1.0 - uProgress * 0.7);
+    // Multi-tone ink layer: deep black core, frayed gray bleed, porcelain & gold leading edge
+    float bleedBand = smoothstep(0.45, 0.85, 1.0 - bristleFine) * 0.42;
+    float outerRim = smoothstep(0.66, 0.94, vRadial) * (1.0 - uProgress * 0.65);
     float headGlint = smoothstep(head - 0.16, head - 0.01, vUv.x) * leadMask;
-    vec3 color = mix(uInkColor, uHighlightColor, clamp(outerRim * 0.72 + headGlint * 0.85, 0.0, 1.0));
-    color = mix(color, uGoldColor, clamp(headGlint * outerRim * 0.65, 0.0, 1.0));
 
-    gl_FragColor = vec4(color, clamp(alpha * 1.25, 0.0, 0.96));
+    vec3 color = mix(uInkColor, uTrimColor, bleedBand * (1.0 - tipTaper * 0.4));
+    color = mix(color, uHighlightColor, clamp(outerRim * 0.75 + headGlint * 0.9, 0.0, 1.0));
+    color = mix(color, uGoldColor, clamp(headGlint * outerRim * 0.72, 0.0, 1.0));
+
+    gl_FragColor = vec4(color, clamp(alpha * 1.32, 0.0, 0.97));
   }
 `;
 
+const SIMPLEX_NOISE_GLSL = /* glsl */ `
+  vec4 permute(vec4 x) { return mod(((x * 34.0) + 1.0) * x, 289.0); }
+  vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
+
+  float snoise(vec3 v) {
+    const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
+    const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
+
+    vec3 i  = floor(v + dot(v, C.yyy));
+    vec3 x0 = v - i + dot(i, C.xxx);
+
+    vec3 g = step(x0.yzx, x0.xyz);
+    vec3 l = 1.0 - g;
+    vec3 i1 = min(g.xyz, l.zxy);
+    vec3 i2 = max(g.xyz, l.zxy);
+
+    vec3 x1 = x0 - i1 + C.xxx;
+    vec3 x2 = x0 - i2 + C.yyy;
+    vec3 x3 = x0 - D.yyy;
+
+    i = mod(i, 289.0);
+    vec4 p = permute(permute(permute(
+              i.z + vec4(0.0, i1.z, i2.z, 1.0))
+            + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+            + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+
+    float n_ = 1.0 / 7.0;
+    vec3 ns = n_ * D.wyz - D.xzx;
+
+    vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+    vec4 x_ = floor(j * ns.z);
+    vec4 y_ = floor(j - 7.0 * x_);
+
+    vec4 x = x_ * ns.x + ns.yyyy;
+    vec4 y = y_ * ns.x + ns.yyyy;
+    vec4 h = 1.0 - abs(x) - abs(y);
+
+    vec4 b0 = vec4(x.xy, y.xy);
+    vec4 b1 = vec4(x.zw, y.zw);
+
+    vec4 s0 = floor(b0) * 2.0 + 1.0;
+    vec4 s1 = floor(b1) * 2.0 + 1.0;
+    vec4 sh = -step(h, vec4(0.0));
+
+    vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+    vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+
+    vec3 p0 = vec3(a0.xy, h.x);
+    vec3 p1 = vec3(a0.zw, h.y);
+    vec3 p2 = vec3(a1.xy, h.z);
+    vec3 p3 = vec3(a1.zw, h.w);
+
+    vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
+    p0 *= norm.x;
+    p1 *= norm.y;
+    p2 *= norm.z;
+    p3 *= norm.w;
+
+    vec4 m = max(0.6 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+    m = m * m;
+    return 42.0 * dot(m * m, vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
+  }
+
+  float inkFbm(vec3 p) {
+    float val = 0.0;
+    float amp = 0.55;
+    for (int i = 0; i < 3; i++) {
+      val += amp * snoise(p);
+      p *= 2.05;
+      amp *= 0.48;
+    }
+    return val;
+  }
+`;
+
+const THIGH_LEN = 0.29;
+const SHIN_LEN = 0.30;
+const HIP_Y = 0.56;
+const MAX_LEAN_RAD = (14 * Math.PI) / 180;
+
 /**
- * Stylized 2.5D visual rig for "The Remnant":
- * - Living ink body with stepped 10Hz line-boil vertex shader
- * - Unlit/emissive asymmetric porcelain mask with golden crack & single slit eye
- * - Multi-segment paper-edged navy cape reacting dynamically to vx/vy
- * - Upward-drifting ink droplets when idle or slow-moving
- * - 3D GLSL ink-brush slash arcs & ink dash afterimages
+ * Stylized 2.5D articulated rig for "The Remnant":
+ * - Multi-octave Simplex noise liquid-ink silhouette (#060608)
+ * - Porcelain Torn-Page Mask (strictly no horns, no mouth; slit eye + gold fracture)
+ * - 2-Bone Analytical IK legs & gait cycle synced to vx with ground ripples
+ * - 6-segment Verlet tattered navy cape (#111524 + frayed #8c929d trim)
+ * - Engraver's broken stylus held by articulated ink-tendril arm
+ * - Continuous ink aura, upward idle drips, footstep/landing/skid/slash-tip splatters
  */
 export class PlayerVisuals {
   public readonly root = new THREE.Group();
   private readonly bodyPivot = new THREE.Group();
-  private readonly torsoGroup = new THREE.Group();
+  private readonly torsoPivot = new THREE.Group();
+  private readonly headGroup = new THREE.Group();
   private readonly maskGroup = new THREE.Group();
-  private readonly leftLeg = new THREE.Mesh();
-  private readonly rightLeg = new THREE.Mesh();
   private readonly armGroup = new THREE.Group();
+  private readonly forearmGroup = new THREE.Group();
   private readonly stylusGroup = new THREE.Group();
 
+  private readonly leftLeg: LegRig;
+  private readonly rightLeg: LegRig;
+  private readonly tatteredHemTendrils: THREE.Mesh[] = [];
+
   private readonly inkMaterial: THREE.MeshBasicMaterial;
-  private readonly boilUniforms = {
-    uBoilTime: { value: 0 },
-    uBoilAmplitude: { value: 0.016 },
+  private readonly inkUniforms = {
+    uInkTime: { value: 0 },
+    uInkAmp: { value: 0.022 },
   };
 
-  // Dynamic multi-segment navy cape
-  private readonly capeSegments = 9;
-  private readonly capeNodes: THREE.Vector3[] = [];
+  // Tattered 6-segment Verlet cape (6 nodes = 5 articulated spans)
+  private readonly capeSegments = 6;
+  private readonly capeCols = 5;
+  private readonly capeNodes: CapeVerletNode[] = [];
   private readonly capeGeometry: THREE.BufferGeometry;
   private readonly capeMesh: THREE.Mesh;
-  private readonly capeEdgeMesh: THREE.Line;
   private readonly capeEdgeGeometry: THREE.BufferGeometry;
+  private readonly capeEdgeMesh: THREE.Line;
 
-  // Upward ink drip particle pool
-  private readonly dripCount = 36;
-  private readonly drips: InkDrip[] = [];
+  // Living ink particle pools
+  private readonly auraPool: InkParticle[] = [];
+  private readonly auraMesh: THREE.InstancedMesh;
+  private auraSpawnAccum = 0;
+
+  private readonly dripPool: InkParticle[] = [];
   private readonly dripMesh: THREE.InstancedMesh;
-  private readonly dripDummy = new THREE.Object3D();
-  private dripSpawnAccumulator = 0;
+  private dripSpawnAccum = 0;
 
-  // Afterimage pool for Ink Dash
+  private readonly splashPool: InkParticle[] = [];
+  private readonly splashMesh: THREE.InstancedMesh;
+
+  private readonly ripples: GroundRipple[] = [];
+  private rippleCursor = 0;
+
   private readonly afterimages: AfterimageGhost[] = [];
   private afterimageCursor = 0;
 
-  // 3D Ink-Brush slash arc pool
   private readonly slashArcPool: ActiveSlashArc[] = [];
   private slashPoolCursor = 0;
 
+  private readonly tempDummy = new THREE.Object3D();
+
   // Procedural animation state
   private elapsed = 0;
-  private currentYaw = 0.34;
-  private currentTiltZ = 0;
-  private currentSquashX = 1;
-  private currentSquashY = 1;
-  private wasGrounded = true;
+  private currentYaw = 0.36;
+  private currentTorsoLean = 0;
+  private squashX = 1;
+  private squashY = 1;
+  private squashVelX = 0;
+  private squashVelY = 0;
+  private gaitPhase = 0;
+  private prevLeftPhaseSin = 0;
+  private prevRightPhaseSin = 0;
   private slashAnimTimer = 0;
   private activeSlashDir: SlashDirection = 'right';
 
@@ -189,52 +333,93 @@ export class PlayerVisuals {
     this.inkMaterial = this.createLivingInkMaterial();
 
     this.root.add(this.bodyPivot);
-    this.buildBodyAndMask();
 
-    // Cape is simulated in world space and added directly to scene
+    // Legs attach to bodyPivot at HIP_Y so torso leans independently from grounded footwork
+    this.leftLeg = this.createArticulatedLeg(-0.085, 0.025);
+    this.rightLeg = this.createArticulatedLeg(0.085, -0.025);
+    this.bodyPivot.add(this.leftLeg.hipPivot, this.rightLeg.hipPivot);
+
+    // Upper body pivots at waist/hips so forward 14° lean feels natural
+    this.torsoPivot.position.set(0, HIP_Y, 0);
+    this.bodyPivot.add(this.torsoPivot);
+    this.buildSlenderTorsoAndArms();
+
+    // 6-segment Verlet tattered cape simulated in world space
     const { mesh, geometry, edgeMesh, edgeGeometry } = this.createCapeMeshes();
     this.capeMesh = mesh;
     this.capeGeometry = geometry;
     this.capeEdgeMesh = edgeMesh;
     this.capeEdgeGeometry = edgeGeometry;
     for (let i = 0; i < this.capeSegments; i++) {
-      this.capeNodes.push(new THREE.Vector3(0, 1.12 - i * 0.11, -0.05));
+      const p = new THREE.Vector3(0, 1.15 - i * 0.18, -0.06);
+      this.capeNodes.push({ pos: p.clone(), prev: p.clone() });
     }
 
-    // Upward ink drips instanced pool
-    const dripGeo = new THREE.SphereGeometry(0.042, 7, 6);
-    const dripMat = new THREE.MeshBasicMaterial({
-      color: PALETTE.INK_BLACK,
+    // Continuous Ink-Wisp Aura Pool (48)
+    const auraGeo = new THREE.SphereGeometry(0.044, 6, 5);
+    const auraMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.INK_SILHOUETTE,
+      transparent: true,
+      opacity: 0.72,
       fog: false,
     });
-    this.dripMesh = new THREE.InstancedMesh(dripGeo, dripMat, this.dripCount);
+    this.auraMesh = new THREE.InstancedMesh(auraGeo, auraMat, 48);
+    this.auraMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.auraMesh.frustumCulled = false;
+    this.initParticlePool(this.auraPool, 48, this.auraMesh);
+
+    // Upward Idle Drips Pool (32)
+    const dripGeo = new THREE.SphereGeometry(0.038, 7, 6);
+    const dripMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.INK_SILHOUETTE,
+      fog: false,
+    });
+    this.dripMesh = new THREE.InstancedMesh(dripGeo, dripMat, 32);
     this.dripMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.dripMesh.frustumCulled = false;
-    for (let i = 0; i < this.dripCount; i++) {
-      this.drips.push({
-        active: false,
-        x: 0,
-        y: -100,
-        z: 0,
-        vx: 0,
-        vy: 0,
-        age: 0,
-        maxAge: 1,
-        baseScale: 1,
-        phase: 0,
+    this.initParticlePool(this.dripPool, 32, this.dripMesh);
+
+    // Footstep / Landing / Skid / Slash-Tip Splatter Pool (64)
+    const splashGeo = new THREE.SphereGeometry(0.04, 6, 5);
+    const splashMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.INK_SILHOUETTE,
+      fog: false,
+    });
+    this.splashMesh = new THREE.InstancedMesh(splashGeo, splashMat, 64);
+    this.splashMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.splashMesh.frustumCulled = false;
+    this.initParticlePool(this.splashPool, 64, this.splashMesh);
+
+    // Ground ink-step ripple rings (12)
+    const rippleGeo = new THREE.RingGeometry(0.06, 0.11, 20);
+    rippleGeo.rotateX(-Math.PI * 0.5);
+    for (let i = 0; i < 12; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: PALETTE.INK_SILHOUETTE,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        fog: false,
       });
-      this.dripDummy.position.set(0, -100, 0);
-      this.dripDummy.scale.setScalar(0.0001);
-      this.dripDummy.updateMatrix();
-      this.dripMesh.setMatrixAt(i, this.dripDummy.matrix);
+      const mesh = new THREE.Mesh(rippleGeo, mat);
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.ripples.push({
+        mesh,
+        material: mat,
+        active: false,
+        age: 0,
+        maxAge: 0.34,
+        maxScale: 2.2,
+      });
     }
 
-    // Dash afterimage pool
+    // Ink Dash Afterimage Ghosts (8 slots -> 5-6 overlapping trails across dash)
     for (let i = 0; i < 8; i++) {
       this.afterimages.push(this.createAfterimageGhost());
     }
 
-    // 3D slash crescent pool
+    // 3D Calligraphy Brush Slash Arcs
     for (let i = 0; i < 4; i++) {
       this.slashArcPool.push(this.createSlashArcInstance());
     }
@@ -242,122 +427,200 @@ export class PlayerVisuals {
     scene.add(this.root);
     scene.add(this.capeMesh);
     scene.add(this.capeEdgeMesh);
+    scene.add(this.auraMesh);
     scene.add(this.dripMesh);
+    scene.add(this.splashMesh);
+  }
+
+  private initParticlePool(
+    pool: InkParticle[],
+    count: number,
+    mesh: THREE.InstancedMesh
+  ): void {
+    for (let i = 0; i < count; i++) {
+      pool.push({
+        active: false,
+        x: 0,
+        y: -100,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        gravity: 0,
+        drag: 0,
+        age: 0,
+        maxAge: 1,
+        scaleX: 1,
+        scaleY: 1,
+        phase: 0,
+      });
+      this.tempDummy.position.set(0, -100, 0);
+      this.tempDummy.scale.setScalar(0.0001);
+      this.tempDummy.updateMatrix();
+      mesh.setMatrixAt(i, this.tempDummy.matrix);
+    }
   }
 
   private createLivingInkMaterial(): THREE.MeshBasicMaterial {
     const mat = new THREE.MeshBasicMaterial({
-      color: PALETTE.INK_BLACK,
+      color: PALETTE.INK_SILHOUETTE,
       fog: false,
     });
-    mat.customProgramCacheKey = () => 'lacuna-living-ink-boil';
+    mat.customProgramCacheKey = () => 'lacuna-simplex-ink-distortion-v2';
     mat.onBeforeCompile = (shader) => {
-      shader.uniforms.uBoilTime = this.boilUniforms.uBoilTime;
-      shader.uniforms.uBoilAmplitude = this.boilUniforms.uBoilAmplitude;
+      shader.uniforms.uInkTime = this.inkUniforms.uInkTime;
+      shader.uniforms.uInkAmp = this.inkUniforms.uInkAmp;
 
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
           /* glsl */ `
           #include <common>
-          uniform float uBoilTime;
-          uniform float uBoilAmplitude;
+          uniform float uInkTime;
+          uniform float uInkAmp;
+          ${SIMPLEX_NOISE_GLSL}
           `
         )
         .replace(
           '#include <begin_vertex>',
           /* glsl */ `
           #include <begin_vertex>
-          vec3 boilSample = transformed * 5.8 + vec3(uBoilTime * 3.9, uBoilTime * 5.1, uBoilTime * 2.4);
-          float bx = sin(boilSample.x * 2.1 + boilSample.y * 3.3) * cos(boilSample.z * 2.6 - boilSample.x * 1.8);
-          float by = cos(boilSample.y * 2.4 - boilSample.z * 3.1) * sin(boilSample.x * 2.2 + boilSample.y * 1.9);
-          float bz = sin(boilSample.z * 2.8 + boilSample.x * 2.0) * cos(boilSample.y * 2.1);
-          transformed += normal * ((bx + by) * 0.5 * uBoilAmplitude) + vec3(bx, by, bz) * (uBoilAmplitude * 0.35);
+          vec3 samplePos = transformed * 4.4 + vec3(0.0, -uInkTime * 1.45, uInkTime * 0.65);
+          float n1 = inkFbm(samplePos);
+          float n2 = inkFbm(samplePos.yzx + vec3(13.7, uInkTime * 0.9, -4.2));
+          float n3 = snoise(transformed * 7.5 + vec3(uInkTime * 2.1));
+          vec3 inkOffset = normal * (n1 * uInkAmp) + vec3(n2, n1 * 0.6, n3) * (uInkAmp * 0.55);
+          transformed += inkOffset;
           `
         );
     };
     return mat;
   }
 
-  private buildBodyAndMask(): void {
-    // Slender tapered ink torso cloak
-    const torsoGeo = new THREE.CylinderGeometry(0.145, 0.245, 0.72, 12, 4);
-    torsoGeo.translate(0, 0.88, 0);
+  private createArticulatedLeg(hipX: number, hipZ: number): LegRig {
+    const hipPivot = new THREE.Group();
+    hipPivot.position.set(hipX, HIP_Y, hipZ);
+
+    // Tapered slender ink thigh
+    const thighGeo = new THREE.CylinderGeometry(0.056, 0.038, THIGH_LEN, 10, 4);
+    thighGeo.translate(0, -THIGH_LEN * 0.5, 0);
+    const thighMesh = new THREE.Mesh(thighGeo, this.inkMaterial);
+    hipPivot.add(thighMesh);
+
+    const kneePivot = new THREE.Group();
+    kneePivot.position.set(0, -THIGH_LEN, 0);
+
+    // Tapered slender ink shin down to pointed foot tip
+    const shinGeo = new THREE.CylinderGeometry(0.036, 0.014, SHIN_LEN, 10, 4);
+    shinGeo.translate(0, -SHIN_LEN * 0.5, 0);
+    const shinMesh = new THREE.Mesh(shinGeo, this.inkMaterial);
+    kneePivot.add(shinMesh);
+
+    hipPivot.add(kneePivot);
+    return { hipPivot, kneePivot };
+  }
+
+  private buildSlenderTorsoAndArms(): void {
+    // Slender tapered ink-wisp torso (origin at HIP_Y = 0.56)
+    const torsoGeo = new THREE.CylinderGeometry(0.115, 0.195, 0.68, 16, 8);
+    torsoGeo.translate(0, 0.34, 0);
     const torsoMesh = new THREE.Mesh(torsoGeo, this.inkMaterial);
-    this.torsoGroup.add(torsoMesh);
+    this.torsoPivot.add(torsoMesh);
 
-    // Subtle collar shoulders
-    const shoulderGeo = new THREE.SphereGeometry(0.185, 10, 8);
-    shoulderGeo.scale(1.15, 0.55, 0.88);
-    shoulderGeo.translate(0, 1.18, 0);
-    const shoulderMesh = new THREE.Mesh(shoulderGeo, this.inkMaterial);
-    this.torsoGroup.add(shoulderMesh);
+    // Narrow hunched cloak mantle around shoulders
+    const mantleGeo = new THREE.CylinderGeometry(0.135, 0.215, 0.26, 16, 4);
+    mantleGeo.translate(0, 0.57, -0.01);
+    const mantleMesh = new THREE.Mesh(mantleGeo, this.inkMaterial);
+    this.torsoPivot.add(mantleMesh);
 
-    // Ink head silhouette behind mask
-    const headGeo = new THREE.SphereGeometry(0.20, 12, 10);
-    headGeo.scale(0.95, 1.12, 0.9);
-    headGeo.translate(0, 1.42, -0.02);
-    const headMesh = new THREE.Mesh(headGeo, this.inkMaterial);
-    this.torsoGroup.add(headMesh);
-
-    // Twin ink-wisp crown tips framing the mask silhouette
-    const hornGeo = new THREE.ConeGeometry(0.06, 0.28, 7);
-    const leftHorn = new THREE.Mesh(hornGeo, this.inkMaterial);
-    leftHorn.position.set(-0.11, 1.63, -0.02);
-    leftHorn.rotation.z = 0.24;
-    const rightHorn = new THREE.Mesh(hornGeo, this.inkMaterial);
-    rightHorn.position.set(0.11, 1.66, -0.02);
-    rightHorn.rotation.z = -0.18;
-    this.torsoGroup.add(leftHorn, rightHorn);
-
-    // Slender ink legs (pivoted at hip y = 0.58)
-    const legGeo = new THREE.CylinderGeometry(0.062, 0.026, 0.58, 8, 2);
-    legGeo.translate(0, -0.29, 0);
-    this.leftLeg.geometry = legGeo;
-    this.leftLeg.material = this.inkMaterial;
-    this.leftLeg.position.set(-0.085, 0.58, 0.02);
-
-    this.rightLeg.geometry = legGeo;
-    this.rightLeg.material = this.inkMaterial;
-    this.rightLeg.position.set(0.085, 0.58, -0.02);
-
-    this.torsoGroup.add(this.leftLeg, this.rightLeg);
-
-    // Arm & Ink Stylus Needle
-    this.armGroup.position.set(0.06, 1.11, 0.08);
-    const armGeo = new THREE.CylinderGeometry(0.045, 0.024, 0.42, 7);
-    armGeo.translate(0, -0.21, 0);
-    const armMesh = new THREE.Mesh(armGeo, this.inkMaterial);
-    this.armGroup.add(armMesh);
-
-    this.stylusGroup.position.set(0, -0.39, 0.02);
-    const bladeGeo = new THREE.ConeGeometry(0.036, 0.86, 6);
-    bladeGeo.rotateZ(-Math.PI * 0.5);
-    bladeGeo.translate(0.36, 0, 0);
-    const bladeMesh = new THREE.Mesh(bladeGeo, this.inkMaterial);
-
-    const nibGeo = new THREE.ConeGeometry(0.022, 0.14, 6);
-    nibGeo.rotateZ(-Math.PI * 0.5);
-    nibGeo.translate(0.76, 0, 0);
-    const nibMat = new THREE.MeshBasicMaterial({
-      color: PALETTE.GOLD_CRACK,
-      fog: false,
+    // Tattered lower ink-wisp coattail tendrils hanging around waist
+    const tendrilGeo = new THREE.ConeGeometry(0.058, 0.34, 8, 4);
+    tendrilGeo.translate(0, -0.17, 0);
+    const tendrilAngles = [-0.9, -0.35, 0.35, 0.9];
+    tendrilAngles.forEach((ang, idx) => {
+      const mesh = new THREE.Mesh(tendrilGeo, this.inkMaterial);
+      mesh.position.set(
+        Math.sin(ang) * 0.145,
+        0.06,
+        -Math.cos(ang) * 0.095
+      );
+      mesh.rotation.z = Math.sin(ang) * 0.16;
+      mesh.scale.set(0.85 + (idx % 2) * 0.25, 0.85 + (idx % 2) * 0.3, 0.75);
+      this.torsoPivot.add(mesh);
+      this.tatteredHemTendrils.push(mesh);
     });
-    const nibMesh = new THREE.Mesh(nibGeo, nibMat);
-    this.stylusGroup.add(bladeMesh, nibMesh);
-    this.armGroup.add(this.stylusGroup);
-    this.torsoGroup.add(this.armGroup);
 
-    // Asymmetric Porcelain Mask (unlit/emissive look so it stands out sharply)
+    // Smooth slender ink head core (strictly NO horns)
+    this.headGroup.position.set(0, 0.84, 0);
+    const headCoreGeo = new THREE.SphereGeometry(0.165, 16, 12);
+    headCoreGeo.scale(0.88, 1.15, 0.88);
+    const headCoreMesh = new THREE.Mesh(headCoreGeo, this.inkMaterial);
+    headCoreMesh.position.set(0, 0.02, -0.02);
+    this.headGroup.add(headCoreMesh);
+
+    // Trailing ink-smoke wisp curling subtly off the back of the head
+    const napeWispGeo = new THREE.ConeGeometry(0.065, 0.28, 8, 4);
+    napeWispGeo.rotateZ(Math.PI * 0.36);
+    napeWispGeo.translate(-0.14, 0.06, -0.08);
+    const napeWisp = new THREE.Mesh(napeWispGeo, this.inkMaterial);
+    this.headGroup.add(napeWisp);
+
+    // Porcelain Torn-Page Mask (strictly NO horns, NO mouth)
     this.buildPorcelainMask();
-    this.torsoGroup.add(this.maskGroup);
+    this.headGroup.add(this.maskGroup);
+    this.torsoPivot.add(this.headGroup);
 
-    this.bodyPivot.add(this.torsoGroup);
+    // Articulated ink-tendril arm & Engraver's Broken Stylus
+    this.armGroup.position.set(0.05, 0.56, 0.075);
+    const upperArmGeo = new THREE.CylinderGeometry(0.036, 0.024, 0.25, 8, 3);
+    upperArmGeo.translate(0, -0.125, 0);
+    this.armGroup.add(new THREE.Mesh(upperArmGeo, this.inkMaterial));
+
+    this.forearmGroup.position.set(0, -0.24, 0);
+    const forearmGeo = new THREE.CylinderGeometry(0.024, 0.015, 0.23, 8, 3);
+    forearmGeo.translate(0, -0.115, 0);
+    this.forearmGroup.add(new THREE.Mesh(forearmGeo, this.inkMaterial));
+
+    // Engraver's Broken Stylus (dark metallic shaft, ivory parchment grip, snapped pommel, gold nib)
+    this.stylusGroup.position.set(0, -0.22, 0.02);
+
+    const metalMat = new THREE.MeshBasicMaterial({ color: 0x1d2330, fog: false });
+    const ivoryMat = new THREE.MeshBasicMaterial({ color: PALETTE.PORCELAIN, fog: false });
+    const goldMat = new THREE.MeshBasicMaterial({ color: PALETTE.GOLD_CRACK, fog: false });
+
+    // Snapped pommel stub extending slightly behind hand
+    const brokenPommelGeo = new THREE.CylinderGeometry(0.022, 0.014, 0.14, 6);
+    brokenPommelGeo.rotateZ(-Math.PI * 0.5);
+    brokenPommelGeo.translate(-0.07, 0, 0);
+    const brokenPommel = new THREE.Mesh(brokenPommelGeo, metalMat);
+
+    // Ivory wrapped grip
+    const gripGeo = new THREE.CylinderGeometry(0.026, 0.026, 0.16, 7);
+    gripGeo.rotateZ(-Math.PI * 0.5);
+    gripGeo.translate(0.08, 0, 0);
+    const gripMesh = new THREE.Mesh(gripGeo, ivoryMat);
+
+    // Dark metallic tapered engraving blade
+    const shaftGeo = new THREE.CylinderGeometry(0.008, 0.024, 0.62, 6);
+    shaftGeo.rotateZ(-Math.PI * 0.5);
+    shaftGeo.translate(0.47, 0, 0);
+    const shaftMesh = new THREE.Mesh(shaftGeo, metalMat);
+
+    // Sharp gold-inlaid nib tip
+    const nibGeo = new THREE.ConeGeometry(0.015, 0.15, 6);
+    nibGeo.rotateZ(-Math.PI * 0.5);
+    nibGeo.translate(0.84, 0, 0);
+    const nibMesh = new THREE.Mesh(nibGeo, goldMat);
+
+    this.stylusGroup.add(brokenPommel, gripMesh, shaftMesh, nibMesh);
+    this.forearmGroup.add(this.stylusGroup);
+    this.armGroup.add(this.forearmGroup);
+    this.torsoPivot.add(this.armGroup);
   }
 
   private buildPorcelainMask(): void {
-    this.maskGroup.position.set(0.03, 1.43, 0.14);
-    this.maskGroup.rotation.z = -0.10; // Subtle enigmatic tilt
+    this.maskGroup.position.set(0.02, 0.01, 0.125);
+    this.maskGroup.rotation.z = -0.11; // Subtle tilted torn page angle
 
     const porcelainMat = new THREE.MeshBasicMaterial({
       color: PALETTE.PORCELAIN,
@@ -368,65 +631,71 @@ export class PlayerVisuals {
       fog: false,
     });
     const slitEyeMat = new THREE.MeshBasicMaterial({
-      color: PALETTE.INK_BLACK,
+      color: PALETTE.INK_SILHOUETTE,
       fog: false,
     });
 
-    // Sculpted asymmetric oval face shell
+    // Asymmetric torn-page corner mask (strictly NO horns and NO mouth)
     const maskShape = new THREE.Shape();
-    maskShape.moveTo(0, -0.22);
-    maskShape.bezierCurveTo(0.16, -0.20, 0.21, -0.02, 0.18, 0.15);
-    maskShape.bezierCurveTo(0.16, 0.24, 0.09, 0.27, 0.04, 0.21);
-    maskShape.bezierCurveTo(0.0, 0.17, -0.04, 0.19, -0.09, 0.25);
-    maskShape.bezierCurveTo(-0.17, 0.23, -0.20, 0.04, -0.17, -0.11);
-    maskShape.bezierCurveTo(-0.14, -0.19, -0.06, -0.22, 0, -0.22);
+    // Top-left intact corner -> curved left cheek -> pointed lower chin corner
+    maskShape.moveTo(-0.135, 0.215);
+    maskShape.bezierCurveTo(-0.175, 0.07, -0.155, -0.09, -0.02, -0.235);
+    // Lower-right curve ascending to jagged diagonal torn-paper edge
+    maskShape.bezierCurveTo(0.095, -0.16, 0.155, -0.04, 0.165, 0.02);
+    // Jagged torn-page notches across top-right corner
+    maskShape.lineTo(0.115, 0.075);
+    maskShape.lineTo(0.145, 0.115);
+    maskShape.lineTo(0.072, 0.152);
+    maskShape.lineTo(0.095, 0.195);
+    maskShape.lineTo(0.018, 0.205);
+    maskShape.lineTo(-0.022, 0.228);
+    maskShape.lineTo(-0.135, 0.215);
 
     const extrudeGeo = new THREE.ExtrudeGeometry(maskShape, {
-      depth: 0.07,
+      depth: 0.052,
       bevelEnabled: true,
-      bevelThickness: 0.028,
-      bevelSize: 0.022,
+      bevelThickness: 0.018,
+      bevelSize: 0.014,
       bevelSegments: 2,
       curveSegments: 14,
     });
     extrudeGeo.center();
     const maskPlate = new THREE.Mesh(extrudeGeo, porcelainMat);
-    maskPlate.scale.set(0.95, 1.0, 0.9);
+    maskPlate.scale.set(0.92, 1.0, 0.9);
     this.maskGroup.add(maskPlate);
 
-    // Single dark ink slit eye (on intact side)
+    // One sharp dark slit eye on the intact left/front half (no mouth!)
     const eyeShape = new THREE.Shape();
-    eyeShape.moveTo(0, -0.068);
-    eyeShape.quadraticCurveTo(0.032, 0, 0, 0.072);
-    eyeShape.quadraticCurveTo(-0.028, 0, 0, -0.068);
+    eyeShape.moveTo(0, -0.062);
+    eyeShape.quadraticCurveTo(0.026, 0.0, 0.004, 0.068);
+    eyeShape.quadraticCurveTo(-0.024, 0.0, 0, -0.062);
     const eyeGeo = new THREE.ShapeGeometry(eyeShape);
     const eyeMesh = new THREE.Mesh(eyeGeo, slitEyeMat);
-    eyeMesh.position.set(0.062, 0.015, 0.066);
-    eyeMesh.rotation.z = -0.14;
+    eyeMesh.position.set(-0.048, 0.025, 0.046);
+    eyeMesh.rotation.z = 0.12;
     this.maskGroup.add(eyeMesh);
 
-    // Glowing golden kintsugi crack across opposite brow/cheek
+    // Glowing golden fracture running down the torn right side
     const crackPts = [
-      new THREE.Vector3(-0.09, 0.20, 0.068),
-      new THREE.Vector3(-0.055, 0.11, 0.072),
-      new THREE.Vector3(-0.088, 0.04, 0.072),
-      new THREE.Vector3(-0.032, -0.05, 0.072),
-      new THREE.Vector3(-0.058, -0.145, 0.067),
+      new THREE.Vector3(0.072, 0.152, 0.046),
+      new THREE.Vector3(0.045, 0.088, 0.050),
+      new THREE.Vector3(0.082, 0.025, 0.050),
+      new THREE.Vector3(0.036, -0.055, 0.050),
+      new THREE.Vector3(0.062, -0.135, 0.045),
     ];
     const crackCurve = new THREE.CatmullRomCurve3(crackPts, false, 'centripetal', 0.1);
-    const crackGeo = new THREE.TubeGeometry(crackCurve, 18, 0.013, 5, false);
-    const crackMesh = new THREE.Mesh(crackGeo, goldMat);
-    this.maskGroup.add(crackMesh);
+    const crackGeo = new THREE.TubeGeometry(crackCurve, 18, 0.012, 5, false);
+    this.maskGroup.add(new THREE.Mesh(crackGeo, goldMat));
 
-    // Secondary micro-branch off the golden crack
+    // Fine gold fracture hairline branch
     const branchPts = [
-      new THREE.Vector3(-0.068, 0.06, 0.072),
-      new THREE.Vector3(-0.132, 0.02, 0.065),
+      new THREE.Vector3(0.062, 0.04, 0.050),
+      new THREE.Vector3(0.125, -0.01, 0.044),
     ];
     const branchGeo = new THREE.TubeGeometry(
       new THREE.CatmullRomCurve3(branchPts),
       6,
-      0.009,
+      0.0075,
       4,
       false
     );
@@ -439,8 +708,8 @@ export class PlayerVisuals {
     edgeMesh: THREE.Line;
     edgeGeometry: THREE.BufferGeometry;
   } {
-    const rows = this.capeSegments;
-    const cols = 3;
+    const rows = this.capeSegments; // 6 segments
+    const cols = this.capeCols; // 5 columns for tattered multi-notch silhouette
     const positions = new Float32Array(rows * cols * 3);
     const colors = new Float32Array(rows * cols * 3);
     const indices: number[] = [];
@@ -449,9 +718,12 @@ export class PlayerVisuals {
     const edgeColor = new THREE.Color(PALETTE.NAVY_CAPE_EDGE);
 
     for (let r = 0; r < rows; r++) {
+      const t = r / (rows - 1);
       for (let c = 0; c < cols; c++) {
         const idx = (r * cols + c) * 3;
-        const col = c === 1 ? innerColor : edgeColor;
+        const isEdge = c === 0 || c === cols - 1;
+        const blend = isEdge ? 0.18 + t * 0.18 : t * 0.05;
+        const col = innerColor.clone().lerp(edgeColor, blend);
         colors[idx] = col.r;
         colors[idx + 1] = col.g;
         colors[idx + 2] = col.b;
@@ -483,14 +755,15 @@ export class PlayerVisuals {
     const mesh = new THREE.Mesh(geometry, material);
     mesh.frustumCulled = false;
 
-    // Paper-edged crisp hem line tracing the outer cape contour
-    const edgePositions = new Float32Array((rows * 2 + 1) * 3);
+    // Frayed pale-gray paper trim tracing left edge -> tattered bottom hem -> right edge
+    const outlineVertexCount = rows * 2 + (cols - 2);
+    const edgePositions = new Float32Array(outlineVertexCount * 3);
     const edgeGeometry = new THREE.BufferGeometry();
     edgeGeometry.setAttribute('position', new THREE.BufferAttribute(edgePositions, 3));
     const edgeMat = new THREE.LineBasicMaterial({
-      color: PALETTE.PORCELAIN,
+      color: PALETTE.NAVY_CAPE_EDGE,
       transparent: true,
-      opacity: 0.34,
+      opacity: 0.72,
       fog: false,
     });
     const edgeMesh = new THREE.Line(edgeGeometry, edgeMat);
@@ -502,7 +775,7 @@ export class PlayerVisuals {
   private createAfterimageGhost(): AfterimageGhost {
     const group = new THREE.Group();
     const bodyMat = new THREE.MeshBasicMaterial({
-      color: PALETTE.INK_BLACK,
+      color: PALETTE.INK_SILHOUETTE,
       transparent: true,
       opacity: 0,
       depthWrite: false,
@@ -515,22 +788,44 @@ export class PlayerVisuals {
       depthWrite: false,
       fog: false,
     });
+    const capeMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.NAVY_CAPE,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      fog: false,
+    });
 
-    const cloakGeo = new THREE.CylinderGeometry(0.16, 0.28, 1.15, 8);
-    cloakGeo.translate(0, 0.72, 0);
-    const cloak = new THREE.Mesh(cloakGeo, bodyMat);
+    const torsoGeo = new THREE.CylinderGeometry(0.115, 0.21, 1.05, 8);
+    torsoGeo.translate(0, 0.78, 0);
+    const torso = new THREE.Mesh(torsoGeo, bodyMat);
 
-    const headGeo = new THREE.SphereGeometry(0.19, 8, 7);
-    headGeo.translate(0.03, 1.42, 0.08);
+    const headGeo = new THREE.SphereGeometry(0.16, 8, 7);
+    headGeo.scale(0.9, 1.15, 0.88);
+    headGeo.translate(0.02, 1.40, 0.08);
     const head = new THREE.Mesh(headGeo, maskMat);
 
-    group.add(cloak, head);
+    // Clone topology of the 6-segment cape so ghost captures live cape silhouette
+    const capePos = new Float32Array(this.capeSegments * this.capeCols * 3);
+    const capeGeo = new THREE.BufferGeometry();
+    capeGeo.setAttribute('position', new THREE.BufferAttribute(capePos, 3));
+    capeGeo.setIndex(this.capeGeometry.getIndex()!);
+    const capeGhostMesh = new THREE.Mesh(capeGeo, capeMat);
+    capeGhostMesh.frustumCulled = false;
+
+    const charWrapper = new THREE.Group();
+    charWrapper.add(torso, head);
+    group.add(charWrapper, capeGhostMesh);
     group.visible = false;
     this.scene.add(group);
 
     return {
-      mesh: group,
-      materials: [bodyMat, maskMat],
+      group,
+      bodyMat,
+      maskMat,
+      capeMat,
+      capeGeo,
       age: 0,
       maxAge: 0.22,
       active: false,
@@ -538,16 +833,16 @@ export class PlayerVisuals {
   }
 
   private createSlashArcInstance(): ActiveSlashArc {
-    const segsU = 26;
-    const segsV = 5;
+    const segsU = 30;
+    const segsV = 6;
     const positions = new Float32Array((segsU + 1) * (segsV + 1) * 3);
     const uvs = new Float32Array((segsU + 1) * (segsV + 1) * 2);
     const indices: number[] = [];
 
-    const startAngle = -Math.PI * 0.48;
-    const endAngle = Math.PI * 0.48;
-    const innerR = SLASH_RANGE * 0.44;
-    const outerR = SLASH_RANGE * 1.06;
+    const startAngle = -Math.PI * 0.50;
+    const endAngle = Math.PI * 0.50;
+    const innerR = SLASH_RANGE * 0.42;
+    const outerR = SLASH_RANGE * 1.10;
 
     let ptr = 0;
     let uvPtr = 0;
@@ -555,7 +850,7 @@ export class PlayerVisuals {
       const u = iu / segsU;
       const theta = THREE.MathUtils.lerp(startAngle, endAngle, u);
       const widthScale = Math.sin(u * Math.PI);
-      const localInner = THREE.MathUtils.lerp(outerR * 0.84, innerR, widthScale);
+      const localInner = THREE.MathUtils.lerp(outerR * 0.85, innerR, widthScale);
       const zCurve = Math.sin(u * Math.PI) * 0.24 - 0.06;
 
       for (let iv = 0; iv <= segsV; iv++) {
@@ -592,7 +887,8 @@ export class PlayerVisuals {
       uniforms: {
         uProgress: { value: 0 },
         uSeed: { value: 1 },
-        uInkColor: { value: new THREE.Color(PALETTE.INK_BLACK) },
+        uInkColor: { value: new THREE.Color(PALETTE.INK_SILHOUETTE) },
+        uTrimColor: { value: new THREE.Color(PALETTE.NAVY_CAPE_EDGE) },
         uHighlightColor: { value: new THREE.Color(PALETTE.PORCELAIN) },
         uGoldColor: { value: new THREE.Color(PALETTE.GOLD_CRACK) },
       },
@@ -613,7 +909,33 @@ export class PlayerVisuals {
       age: 0,
       duration: SLASH_ARC_DURATION,
       active: false,
+      originX: 0,
+      originY: 0,
+      direction: 'right',
+      splatterTimer: 0,
     };
+  }
+
+  public onJumpLaunch(x: number, y: number): void {
+    this.squashX = 0.86;
+    this.squashY = 1.18;
+    this.squashVelX = 0;
+    this.squashVelY = 0;
+    this.spawnGroundRipple(x, y, 1.8);
+    this.spawnSplashBurst(x, y + 0.04, 7, 2.4, 2.2, 0.28);
+  }
+
+  public onTurnSkid(x: number, y: number, prevMoveDir: 1 | -1): void {
+    this.spawnGroundRipple(x, y, 1.5);
+    for (let i = 0; i < 9; i++) {
+      this.spawnInkSplash(
+        x + (Math.random() - 0.5) * 0.24,
+        y + 0.05 + Math.random() * 0.1,
+        prevMoveDir * (2.0 + Math.random() * 2.8),
+        0.9 + Math.random() * 1.9,
+        0.5 + Math.random() * 0.65
+      );
+    }
   }
 
   public spawnSlashArc(x: number, y: number, direction: SlashDirection): void {
@@ -623,10 +945,13 @@ export class PlayerVisuals {
     arc.active = true;
     arc.age = 0;
     arc.duration = SLASH_ARC_DURATION;
+    arc.originX = x;
+    arc.originY = y + 0.86;
+    arc.direction = direction;
+    arc.splatterTimer = 0;
     arc.material.uniforms.uProgress.value = 0;
     arc.material.uniforms.uSeed.value = Math.random() * 50.0;
 
-    // Center slash near Remnant chest center (y + 0.86)
     arc.mesh.position.set(x, y + 0.86, 0.14);
     arc.mesh.rotation.set(0, 0, 0);
     arc.mesh.scale.set(1, 1, 1);
@@ -650,6 +975,9 @@ export class PlayerVisuals {
     arc.mesh.visible = true;
     this.slashAnimTimer = SLASH_ARC_DURATION;
     this.activeSlashDir = direction;
+
+    // Initial burst of ink splatters flying off the stylus swing
+    this.emitSlashTipSplatters(arc, 0.25, 6);
   }
 
   public spawnDashAfterimage(x: number, y: number, facing: 1 | -1): void {
@@ -658,46 +986,63 @@ export class PlayerVisuals {
 
     ghost.active = true;
     ghost.age = 0;
-    ghost.mesh.visible = true;
-    ghost.mesh.position.set(x, y, -0.06);
-    ghost.mesh.rotation.set(0, facing * 0.34, -facing * 0.18);
-    ghost.mesh.scale.set(1.02, 0.94, 1);
-    ghost.materials[0].opacity = 0.55;
-    ghost.materials[1].opacity = 0.32;
+    ghost.group.visible = true;
+
+    const charWrapper = ghost.group.children[0];
+    charWrapper.position.set(x, y, -0.06);
+    charWrapper.rotation.set(0, facing * 0.36, -facing * 0.26);
+    charWrapper.scale.set(1.04, 0.94, 1);
+
+    // Copy live world-space 6-segment cape vertices into ghost cape snapshot
+    const liveAttr = this.capeGeometry.getAttribute('position') as THREE.BufferAttribute;
+    const ghostAttr = ghost.capeGeo.getAttribute('position') as THREE.BufferAttribute;
+    (ghostAttr.array as Float32Array).set(liveAttr.array as Float32Array);
+    ghostAttr.needsUpdate = true;
+
+    ghost.bodyMat.opacity = 0.58;
+    ghost.maskMat.opacity = 0.36;
+    ghost.capeMat.opacity = 0.52;
   }
 
   public snapCapeTo(x: number, y: number, facing: 1 | -1): void {
     for (let i = 0; i < this.capeSegments; i++) {
-      this.capeNodes[i].set(
-        x - facing * (0.08 + i * 0.05),
-        y + 1.15 - i * 0.11,
-        -0.06
-      );
+      const px = x - facing * (0.08 + i * 0.08);
+      const py = y + 1.15 - i * 0.17;
+      const pz = -0.07 - i * 0.015;
+      this.capeNodes[i].pos.set(px, py, pz);
+      this.capeNodes[i].prev.set(px, py, pz);
     }
     this.updateCapeGeometry(facing, 0, 0);
   }
 
   public update(dt: number, state: PlayerVisualState): void {
     this.elapsed += dt;
+    this.inkUniforms.uInkTime.value = this.elapsed;
 
-    // Stepped 10Hz (~every 6 frames at 60fps) line boil uniform
-    this.boilUniforms.uBoilTime.value = Math.floor(this.elapsed * 10.0) / 10.0;
+    // Landing squash proportional to fall speed, recovering smoothly over ~0.14s
+    if (state.landingImpactSpeed > 1.0) {
+      const impactNorm = THREE.MathUtils.clamp((state.landingImpactSpeed - 4) / 18, 0, 1);
+      this.squashY = THREE.MathUtils.lerp(0.88, 0.74, impactNorm);
+      this.squashX = THREE.MathUtils.lerp(1.12, 1.24, impactNorm);
+      this.squashVelX = 0;
+      this.squashVelY = 0;
 
-    // Landing squash & jump stretch juice
-    if (!this.wasGrounded && state.isGrounded) {
-      this.currentSquashX = 1.20;
-      this.currentSquashY = 0.82;
-    } else if (this.wasGrounded && !state.isGrounded && state.vy > 4.0) {
-      this.currentSquashX = 0.86;
-      this.currentSquashY = 1.16;
+      const splashCount = Math.round(8 + impactNorm * 10);
+      this.spawnGroundRipple(state.x, state.y, 2.2 + impactNorm * 1.4);
+      this.spawnSplashBurst(state.x, state.y + 0.04, splashCount, 3.6 + impactNorm * 2.5, 2.6, 0.36);
     }
-    this.wasGrounded = state.isGrounded;
 
-    const springRate = 1 - Math.exp(-16 * dt);
-    this.currentSquashX = THREE.MathUtils.lerp(this.currentSquashX, 1, springRate);
-    this.currentSquashY = THREE.MathUtils.lerp(this.currentSquashY, 1, springRate);
+    // Spring-damped squash/stretch recovery (~0.14s settle)
+    const springK = 520.0;
+    const springDamp = 32.0;
+    const ax = (1 - this.squashX) * springK - this.squashVelX * springDamp;
+    const ay = (1 - this.squashY) * springK - this.squashVelY * springDamp;
+    this.squashVelX += ax * dt;
+    this.squashVelY += ay * dt;
+    this.squashX = THREE.MathUtils.clamp(this.squashX + this.squashVelX * dt, 0.7, 1.35);
+    this.squashY = THREE.MathUtils.clamp(this.squashY + this.squashVelY * dt, 0.7, 1.35);
 
-    // Smooth 2.5D turnaround angled slightly toward camera so mask never turns away
+    // Smooth 2.5D turnaround toward camera
     const targetYaw = state.facing * 0.36;
     this.currentYaw = THREE.MathUtils.lerp(
       this.currentYaw,
@@ -705,105 +1050,300 @@ export class PlayerVisuals {
       1 - Math.exp(-18 * dt)
     );
 
-    // Forward lean when running or dashing
-    let targetTiltZ = -state.vx * 0.032;
+    // Forward torso lean up to 14° proportional to vx (or steeper during Dash)
+    const speedRatio = THREE.MathUtils.clamp(state.vx / MAX_RUN_SPEED, -1, 1);
+    let targetLean = -speedRatio * MAX_LEAN_RAD;
     if (state.isDashing) {
-      targetTiltZ = -state.facing * 0.28;
+      targetLean = -state.facing * (MAX_LEAN_RAD * 1.65);
+    } else if (state.isSkidding) {
+      targetLean = state.facing * 0.14;
     }
-    this.currentTiltZ = THREE.MathUtils.lerp(
-      this.currentTiltZ,
-      targetTiltZ,
+    this.currentTorsoLean = THREE.MathUtils.lerp(
+      this.currentTorsoLean,
+      targetLean,
       1 - Math.exp(-20 * dt)
     );
 
     this.root.position.set(state.x, state.y, 0);
     this.bodyPivot.rotation.y = this.currentYaw;
-    this.bodyPivot.rotation.z = this.currentTiltZ;
-    this.bodyPivot.scale.set(this.currentSquashX, this.currentSquashY, 1);
+    this.bodyPivot.scale.set(this.squashX, this.squashY, 1);
+    this.torsoPivot.rotation.z = this.currentTorsoLean;
 
-    // Subtle idle breath & run stride animation
-    const speedNorm = Math.min(Math.abs(state.vx) / 5.31, 1);
-    const runCycle = this.elapsed * 15.0;
-
-    if (state.isDashing) {
-      this.leftLeg.rotation.z = -state.facing * 0.52;
-      this.rightLeg.rotation.z = -state.facing * 0.25;
-      this.torsoGroup.position.y = 0;
-    } else if (!state.isGrounded) {
-      const airPitch = THREE.MathUtils.clamp(state.vy * 0.035, -0.45, 0.45);
-      this.leftLeg.rotation.z = airPitch * state.facing - 0.16;
-      this.rightLeg.rotation.z = -airPitch * state.facing + 0.18;
-      this.torsoGroup.position.y = 0;
-    } else if (speedNorm > 0.06) {
-      const swing = Math.sin(runCycle) * 0.56 * speedNorm;
-      this.leftLeg.rotation.z = swing;
-      this.rightLeg.rotation.z = -swing;
-      this.torsoGroup.position.y = Math.abs(Math.cos(runCycle)) * 0.045 * speedNorm;
+    // Subtle idle breath & vertical stride bob
+    const speedNorm = Math.min(Math.abs(state.vx) / MAX_RUN_SPEED, 1);
+    if (state.isGrounded && speedNorm > 0.05 && !state.isDashing && !state.isSkidding) {
+      // Sync gait phase directly to horizontal velocity so feet never slide
+      this.gaitPhase += (Math.abs(state.vx) / 0.42) * dt * Math.PI;
+      this.torsoPivot.position.y = HIP_Y + Math.abs(Math.cos(this.gaitPhase)) * 0.042 * speedNorm;
+    } else if (state.isGrounded && !state.isDashing) {
+      this.torsoPivot.position.y = HIP_Y + Math.sin(this.elapsed * 2.4) * 0.022;
     } else {
-      this.leftLeg.rotation.z = THREE.MathUtils.lerp(this.leftLeg.rotation.z, 0.06, springRate);
-      this.rightLeg.rotation.z = THREE.MathUtils.lerp(this.rightLeg.rotation.z, -0.06, springRate);
-      this.torsoGroup.position.y = Math.sin(this.elapsed * 2.6) * 0.018;
+      this.torsoPivot.position.y = HIP_Y;
     }
 
-    // Stylus arm pose
-    if (this.slashAnimTimer > 0) {
-      this.slashAnimTimer = Math.max(0, this.slashAnimTimer - dt);
-      const t = 1 - this.slashAnimTimer / SLASH_ARC_DURATION;
-      if (this.activeSlashDir === 'up') {
-        this.armGroup.rotation.z = THREE.MathUtils.lerp(0.6, 2.3, t);
-      } else if (this.activeSlashDir === 'down') {
-        this.armGroup.rotation.z = THREE.MathUtils.lerp(-0.2, -1.9, t);
-      } else {
-        this.armGroup.rotation.z = state.facing * THREE.MathUtils.lerp(1.4, -0.9, t);
-      }
-      this.stylusGroup.rotation.z = 0;
-    } else {
-      const targetArmZ = state.facing * (-0.35 - speedNorm * 0.35);
-      this.armGroup.rotation.z = THREE.MathUtils.lerp(this.armGroup.rotation.z, targetArmZ, springRate);
-      this.stylusGroup.rotation.z = state.facing > 0 ? -0.4 : Math.PI + 0.4;
+    // Gentle sway on tattered cloak hem tendrils
+    for (let i = 0; i < this.tatteredHemTendrils.length; i++) {
+      const tendril = this.tatteredHemTendrils[i];
+      tendril.rotation.z =
+        -state.vx * 0.04 + Math.sin(this.elapsed * 5.2 + i * 1.4) * (0.08 + speedNorm * 0.12);
     }
 
-    // Update dynamic navy cape, upward ink drips, afterimages, and slash arcs
-    this.updateCapeSimulation(dt, state);
-    this.updateInkDrips(dt, state);
+    // Articulated 2-Bone Leg IK + Footstep Ink Splashes
+    this.updateArticulatedLegs(dt, state, speedNorm);
+
+    // Articulated Arm & Engraver's Broken Stylus
+    this.updateArmAndStylus(dt, state, speedNorm);
+
+    // 6-Segment Verlet Cape
+    this.updateCapeVerlet(dt, state);
+
+    // Living Ink Particles, Ripples, Ghosts, and Brush Slash Arcs
+    this.updateAuraParticles(dt, state);
+    this.updateUpwardDrips(dt, state);
+    this.updateSplashes(dt);
+    this.updateRipples(dt);
     this.updateAfterimages(dt);
     this.updateSlashArcs(dt);
   }
 
-  private updateCapeSimulation(dt: number, state: PlayerVisualState): void {
+  private updateArticulatedLegs(
+    dt: number,
+    state: PlayerVisualState,
+    speedNorm: number
+  ): void {
+    const f = state.facing;
+    let leftFootX = -0.07;
+    let leftFootY = 0;
+    let rightFootX = 0.07;
+    let rightFootY = 0;
+
+    if (state.isDashing) {
+      // Streamlined horizontal trail during dash
+      leftFootX = -f * 0.34;
+      leftFootY = 0.24;
+      rightFootX = -f * 0.22;
+      rightFootY = 0.16;
+    } else if (!state.isGrounded) {
+      // Airborne: tuck knees upward on jump rise, extend downward on fall
+      const riseFactor = THREE.MathUtils.clamp(state.vy / 16.0, -1, 1);
+      if (riseFactor > 0) {
+        leftFootX = f * 0.12;
+        leftFootY = 0.18 + riseFactor * 0.12;
+        rightFootX = -f * 0.10;
+        rightFootY = 0.08 + riseFactor * 0.09;
+      } else {
+        const fallFactor = -riseFactor;
+        leftFootX = f * 0.04 - state.vx * 0.02;
+        leftFootY = 0.02 - fallFactor * 0.04;
+        rightFootX = -f * 0.08 - state.vx * 0.02;
+        rightFootY = 0.06 - fallFactor * 0.03;
+      }
+    } else if (state.isSkidding) {
+      // Turn-around heel brace pose
+      leftFootX = f * 0.19;
+      leftFootY = 0.01;
+      rightFootX = -f * 0.17;
+      rightFootY = 0.03;
+    } else if (speedNorm > 0.06) {
+      // Smooth alternating stride cycle driven directly by vx
+      const strideLen = 0.24 * speedNorm;
+      const liftH = 0.21 * speedNorm;
+
+      const sL = Math.sin(this.gaitPhase);
+      const cL = Math.cos(this.gaitPhase);
+      const sR = Math.sin(this.gaitPhase + Math.PI);
+      const cR = Math.cos(this.gaitPhase + Math.PI);
+
+      leftFootX = f * cL * strideLen;
+      leftFootY = Math.max(0, sL) * liftH;
+
+      rightFootX = f * cR * strideLen;
+      rightFootY = Math.max(0, sR) * liftH;
+
+      // Detect exact foot plant transitions to trigger ink step ripples & splashes
+      if (this.prevLeftPhaseSin > 0 && sL <= 0) {
+        this.spawnGroundRipple(state.x + leftFootX * 0.5, state.y, 1.35);
+        this.spawnSplashBurst(state.x + leftFootX * 0.4, state.y + 0.02, 4, 1.6, 1.5, 0.22);
+      }
+      if (this.prevRightPhaseSin > 0 && sR <= 0) {
+        this.spawnGroundRipple(state.x + rightFootX * 0.5, state.y, 1.35);
+        this.spawnSplashBurst(state.x + rightFootX * 0.4, state.y + 0.02, 4, 1.6, 1.5, 0.22);
+      }
+
+      this.prevLeftPhaseSin = sL;
+      this.prevRightPhaseSin = sR;
+    } else {
+      // Idle stance with subtle weight shift
+      const shift = Math.sin(this.elapsed * 1.8) * 0.018;
+      leftFootX = -0.08 + shift;
+      leftFootY = 0;
+      rightFootX = 0.08 + shift;
+      rightFootY = 0;
+      this.prevLeftPhaseSin = 0;
+      this.prevRightPhaseSin = 0;
+    }
+
+    const hipPosY = this.torsoPivot.position.y;
+    this.solveLegIK(this.leftLeg, -0.075, hipPosY, leftFootX, leftFootY, f, dt);
+    this.solveLegIK(this.rightLeg, 0.075, hipPosY, rightFootX, rightFootY, f, dt);
+  }
+
+  private solveLegIK(
+    leg: LegRig,
+    hipX: number,
+    hipY: number,
+    targetX: number,
+    targetY: number,
+    facing: 1 | -1,
+    dt: number
+  ): void {
+    leg.hipPivot.position.y = hipY;
+    const dx = targetX - hipX;
+    const dy = targetY - hipY;
+
+    const maxReach = THIGH_LEN + SHIN_LEN - 0.015;
+    const dist = THREE.MathUtils.clamp(Math.hypot(dx, dy), 0.1, maxReach);
+
+    // Angle measured from downward -Y toward +X
+    const phi = Math.atan2(dx, -dy);
+
+    const cosAlpha = THREE.MathUtils.clamp(
+      (THIGH_LEN * THIGH_LEN + dist * dist - SHIN_LEN * SHIN_LEN) / (2 * THIGH_LEN * dist),
+      -1,
+      1
+    );
+    const alpha = Math.acos(cosAlpha);
+
+    const cosKnee = THREE.MathUtils.clamp(
+      (THIGH_LEN * THIGH_LEN + SHIN_LEN * SHIN_LEN - dist * dist) / (2 * THIGH_LEN * SHIN_LEN),
+      -1,
+      1
+    );
+    const kneeInterior = Math.acos(cosKnee);
+
+    const targetHipAngle = phi + alpha * facing;
+    const targetKneeAngle = -(Math.PI - kneeInterior) * facing;
+
+    const rate = 1 - Math.exp(-32 * dt);
+    leg.hipPivot.rotation.z = THREE.MathUtils.lerp(
+      leg.hipPivot.rotation.z,
+      targetHipAngle,
+      rate
+    );
+    leg.kneePivot.rotation.z = THREE.MathUtils.lerp(
+      leg.kneePivot.rotation.z,
+      targetKneeAngle,
+      rate
+    );
+  }
+
+  private updateArmAndStylus(
+    dt: number,
+    state: PlayerVisualState,
+    speedNorm: number
+  ): void {
+    const rate = 1 - Math.exp(-26 * dt);
+    const f = state.facing;
+
+    if (this.slashAnimTimer > 0) {
+      this.slashAnimTimer = Math.max(0, this.slashAnimTimer - dt);
+      const t = 1 - this.slashAnimTimer / SLASH_ARC_DURATION;
+      if (this.activeSlashDir === 'up') {
+        this.armGroup.rotation.z = THREE.MathUtils.lerp(0.5, 2.45, t);
+        this.forearmGroup.rotation.z = 0.25;
+      } else if (this.activeSlashDir === 'down') {
+        this.armGroup.rotation.z = THREE.MathUtils.lerp(-0.15, -2.05, t);
+        this.forearmGroup.rotation.z = -0.2;
+      } else {
+        this.armGroup.rotation.z = f * THREE.MathUtils.lerp(1.55, -0.95, t);
+        this.forearmGroup.rotation.z = f * 0.25;
+      }
+      this.stylusGroup.rotation.z = f > 0 ? -0.1 : Math.PI + 0.1;
+    } else if (state.isDashing) {
+      this.armGroup.rotation.z = THREE.MathUtils.lerp(this.armGroup.rotation.z, -f * 0.9, rate);
+      this.forearmGroup.rotation.z = THREE.MathUtils.lerp(this.forearmGroup.rotation.z, -f * 0.2, rate);
+      this.stylusGroup.rotation.z = f > 0 ? -0.55 : Math.PI + 0.55;
+    } else {
+      const idleBreath = Math.sin(this.elapsed * 2.4) * 0.05;
+      const runPump = Math.sin(this.gaitPhase) * 0.26 * speedNorm;
+      const targetShoulder = f * (-0.36 - speedNorm * 0.34) + runPump + idleBreath;
+      const targetElbow = f * (0.28 + speedNorm * 0.18);
+
+      this.armGroup.rotation.z = THREE.MathUtils.lerp(
+        this.armGroup.rotation.z,
+        targetShoulder,
+        rate
+      );
+      this.forearmGroup.rotation.z = THREE.MathUtils.lerp(
+        this.forearmGroup.rotation.z,
+        targetElbow,
+        rate
+      );
+      this.stylusGroup.rotation.z = f > 0 ? -0.35 : Math.PI + 0.35;
+    }
+  }
+
+  private updateCapeVerlet(dt: number, state: PlayerVisualState): void {
+    const safeDt = Math.min(Math.max(dt, 0.001), 0.033);
     const anchorX = state.x - state.facing * 0.09;
-    const anchorY = state.y + 1.16 + this.torsoGroup.position.y;
-    const anchorZ = -0.05;
+    const anchorY = state.y + this.torsoPivot.position.y + 0.59;
+    const anchorZ = -0.055;
 
-    this.capeNodes[0].set(anchorX, anchorY, anchorZ);
+    this.capeNodes[0].pos.set(anchorX, anchorY, anchorZ);
+    this.capeNodes[0].prev.set(anchorX, anchorY, anchorZ);
 
-    const segLen = 0.125;
-    const windX = -state.vx * 0.85 - state.facing * 0.9;
-    const windY = -state.vy * 0.25 - 3.6;
+    const damping = 0.86;
+    const segLen = 0.205;
+    const windX = -state.vx * 3.8 - state.facing * (2.6 + (state.isDashing ? 8.0 : 0));
+    const windY = -state.vy * 1.4 - 14.5;
 
+    // Verlet integration step
     for (let i = 1; i < this.capeSegments; i++) {
-      const prev = this.capeNodes[i - 1];
-      const curr = this.capeNodes[i];
+      const node = this.capeNodes[i];
+      const velX = (node.pos.x - node.prev.x) * damping;
+      const velY = (node.pos.y - node.prev.y) * damping;
+      const velZ = (node.pos.z - node.prev.z) * damping;
 
-      const flutter = Math.sin(this.elapsed * 9.5 - i * 0.85) * (0.28 + Math.abs(state.vx) * 0.12);
-      const targetX = curr.x + (windX + flutter) * dt * 1.65;
-      const targetY = curr.y + windY * dt * 0.65;
-      const targetZ = anchorZ - i * 0.022 + Math.cos(this.elapsed * 6.5 - i * 0.6) * 0.015;
+      node.prev.copy(node.pos);
 
-      curr.set(targetX, targetY, targetZ);
+      const turb =
+        Math.sin(this.elapsed * 8.2 - i * 1.15) * (1.8 + Math.abs(state.vx) * 0.7) +
+        Math.cos(this.elapsed * 14.3 + i * 1.7) * 0.85;
+      const turbZ = Math.cos(this.elapsed * 6.4 - i * 0.9) * 0.55;
 
-      // Distance constraint back to previous node
-      const dx = curr.x - prev.x;
-      const dy = curr.y - prev.y;
-      const dz = curr.z - prev.z;
-      const dist = Math.hypot(dx, dy, dz) || 0.0001;
-      curr.x = prev.x + (dx / dist) * segLen;
-      curr.y = prev.y + (dy / dist) * segLen;
-      curr.z = prev.z + (dz / dist) * segLen;
+      node.pos.x += velX + (windX + turb) * safeDt * safeDt * 18.0;
+      node.pos.y += velY + windY * safeDt * safeDt * 18.0;
+      node.pos.z += velZ + turbZ * safeDt * safeDt * 12.0 - 0.002 * i;
+    }
 
-      // Clamp cape above floor at Y = 0.03
-      if (curr.y < 0.03) {
-        curr.y = 0.03;
+    // 4 constraint relaxation passes for fluid non-stretching cloth
+    for (let iter = 0; iter < 4; iter++) {
+      this.capeNodes[0].pos.set(anchorX, anchorY, anchorZ);
+      for (let i = 1; i < this.capeSegments; i++) {
+        const prev = this.capeNodes[i - 1].pos;
+        const curr = this.capeNodes[i].pos;
+        const dx = curr.x - prev.x;
+        const dy = curr.y - prev.y;
+        const dz = curr.z - prev.z;
+        const dist = Math.hypot(dx, dy, dz) || 0.0001;
+        const diff = (dist - segLen) / dist;
+
+        if (i === 1) {
+          curr.x -= dx * diff;
+          curr.y -= dy * diff;
+          curr.z -= dz * diff;
+        } else {
+          prev.x += dx * diff * 0.25;
+          prev.y += dy * diff * 0.25;
+          prev.z += dz * diff * 0.25;
+          curr.x -= dx * diff * 0.75;
+          curr.y -= dy * diff * 0.75;
+          curr.z -= dz * diff * 0.75;
+        }
+
+        if (curr.y < state.y + 0.04) {
+          curr.y = state.y + 0.04;
+        }
       }
     }
 
@@ -813,110 +1353,290 @@ export class PlayerVisuals {
   private updateCapeGeometry(facing: 1 | -1, vx: number, vy: number): void {
     const posAttr = this.capeGeometry.getAttribute('position') as THREE.BufferAttribute;
     const edgeAttr = this.capeEdgeGeometry.getAttribute('position') as THREE.BufferAttribute;
-    const speedFlare = Math.min(Math.hypot(vx, vy) * 0.025, 0.18);
+    const speedFlare = Math.min(Math.hypot(vx, vy) * 0.026, 0.20);
+    const cols = this.capeCols; // 5 columns
 
-    const cols = 3;
+    // Tattered serrated lengths at bottom hem for columns 0..4
+    const hemTatterOffsets = [-0.08, 0.05, -0.03, 0.07, -0.06];
+
     for (let r = 0; r < this.capeSegments; r++) {
-      const node = this.capeNodes[r];
+      const node = this.capeNodes[r].pos;
       const t = r / (this.capeSegments - 1);
-      const halfSpan = 0.13 + t * (0.22 + speedFlare);
+      const halfSpan = 0.125 + t * (0.24 + speedFlare);
 
-      // Left flare, center spine, right flare
-      const spreadX = -facing * halfSpan * 0.55;
-      const spreadZ = halfSpan * 0.82;
+      for (let c = 0; c < cols; c++) {
+        const uCol = (c / (cols - 1)) * 2 - 1; // -1 .. +1
+        const spreadX = -facing * Math.abs(uCol) * halfSpan * 0.45;
+        const spreadZ = uCol * halfSpan * 0.85;
+        const tatterDrop = r === this.capeSegments - 1 ? hemTatterOffsets[c] : 0;
 
-      const idxL = (r * cols + 0) * 3;
-      posAttr.array[idxL] = node.x + spreadX;
-      posAttr.array[idxL + 1] = node.y;
-      posAttr.array[idxL + 2] = node.z - spreadZ;
-
-      const idxC = (r * cols + 1) * 3;
-      posAttr.array[idxC] = node.x;
-      posAttr.array[idxC + 1] = node.y;
-      posAttr.array[idxC + 2] = node.z;
-
-      const idxR = (r * cols + 2) * 3;
-      posAttr.array[idxR] = node.x - spreadX * 0.35;
-      posAttr.array[idxR + 1] = node.y;
-      posAttr.array[idxR + 2] = node.z + spreadZ;
-
-      // Update paper hem contour line (outer side + bottom edge)
-      const eLeft = r * 3;
-      edgeAttr.array[eLeft] = node.x + spreadX;
-      edgeAttr.array[eLeft + 1] = node.y;
-      edgeAttr.array[eLeft + 2] = node.z - spreadZ;
-
-      const rev = (this.capeSegments * 2 - 1 - r) * 3;
-      edgeAttr.array[rev] = node.x - spreadX * 0.35;
-      edgeAttr.array[rev + 1] = node.y;
-      edgeAttr.array[rev + 2] = node.z + spreadZ;
+        const idx = (r * cols + c) * 3;
+        posAttr.array[idx] = node.x + spreadX - facing * tatterDrop * 0.4;
+        posAttr.array[idx + 1] = Math.max(0.03, node.y - tatterDrop);
+        posAttr.array[idx + 2] = node.z + spreadZ;
+      }
     }
 
-    // Close bottom hem center
-    const bottom = this.capeNodes[this.capeSegments - 1];
-    const lastIdx = this.capeSegments * 2 * 3;
-    edgeAttr.array[lastIdx] = bottom.x;
-    edgeAttr.array[lastIdx + 1] = bottom.y;
-    edgeAttr.array[lastIdx + 2] = bottom.z;
+    // Build continuous frayed border trace: left edge (0..rows-1) -> bottom hem (1..cols-2) -> right edge (rows-1..0)
+    let ePtr = 0;
+    for (let r = 0; r < this.capeSegments; r++) {
+      const idx = (r * cols + 0) * 3;
+      edgeAttr.array[ePtr++] = posAttr.array[idx];
+      edgeAttr.array[ePtr++] = posAttr.array[idx + 1];
+      edgeAttr.array[ePtr++] = posAttr.array[idx + 2];
+    }
+    for (let c = 1; c < cols - 1; c++) {
+      const idx = ((this.capeSegments - 1) * cols + c) * 3;
+      edgeAttr.array[ePtr++] = posAttr.array[idx];
+      edgeAttr.array[ePtr++] = posAttr.array[idx + 1];
+      edgeAttr.array[ePtr++] = posAttr.array[idx + 2];
+    }
+    for (let r = this.capeSegments - 1; r >= 0; r--) {
+      const idx = (r * cols + (cols - 1)) * 3;
+      edgeAttr.array[ePtr++] = posAttr.array[idx];
+      edgeAttr.array[ePtr++] = posAttr.array[idx + 1];
+      edgeAttr.array[ePtr++] = posAttr.array[idx + 2];
+    }
 
     posAttr.needsUpdate = true;
     edgeAttr.needsUpdate = true;
   }
 
-  private updateInkDrips(dt: number, state: PlayerVisualState): void {
-    const isSlowOrIdle = Math.abs(state.vx) < 1.35 && !state.isDashing;
-    if (isSlowOrIdle) {
-      this.dripSpawnAccumulator += dt * 16.0;
-      while (this.dripSpawnAccumulator >= 1) {
-        this.dripSpawnAccumulator -= 1;
-        this.spawnInkDrip(state.x, state.y);
-      }
+  private updateAuraParticles(dt: number, state: PlayerVisualState): void {
+    const rate = state.isDashing ? 70.0 : 22.0 + Math.abs(state.vx) * 3.5;
+    this.auraSpawnAccum += dt * rate;
+    while (this.auraSpawnAccum >= 1) {
+      this.auraSpawnAccum -= 1;
+      const slot = this.auraPool.find((p) => !p.active);
+      if (!slot) break;
+
+      // Alternate emission between body cloak and tattered cape edges
+      const fromCape = Math.random() > 0.45;
+      const capeNode = this.capeNodes[2 + Math.floor(Math.random() * (this.capeSegments - 2))].pos;
+      slot.active = true;
+      slot.age = 0;
+      slot.maxAge = 0.35 + Math.random() * 0.38;
+      slot.x = fromCape
+        ? capeNode.x + (Math.random() - 0.5) * 0.24
+        : state.x + (Math.random() - 0.5) * 0.32;
+      slot.y = fromCape
+        ? capeNode.y + (Math.random() - 0.5) * 0.14
+        : state.y + 0.42 + Math.random() * 0.85;
+      slot.z = fromCape ? capeNode.z + (Math.random() - 0.5) * 0.2 : (Math.random() - 0.5) * 0.2;
+      slot.vx = -state.vx * 0.18 + (Math.random() - 0.5) * 0.45;
+      slot.vy = 0.28 + Math.random() * 0.55;
+      slot.vz = (Math.random() - 0.5) * 0.2;
+      slot.gravity = 0;
+      slot.drag = 1.6;
+      slot.scaleX = 0.45 + Math.random() * 0.7;
+      slot.scaleY = slot.scaleX * (1.2 + Math.random() * 0.7);
+      slot.phase = Math.random() * Math.PI * 2;
     }
 
-    for (let i = 0; i < this.dripCount; i++) {
-      const d = this.drips[i];
-      if (!d.active) {
-        this.dripDummy.position.set(0, -100, 0);
-        this.dripDummy.scale.setScalar(0.0001);
-        this.dripDummy.updateMatrix();
-        this.dripMesh.setMatrixAt(i, this.dripDummy.matrix);
-        continue;
-      }
-
-      d.age += dt;
-      if (d.age >= d.maxAge) {
-        d.active = false;
-        continue;
-      }
-
-      const life = 1 - d.age / d.maxAge;
-      d.x += (d.vx + Math.sin(this.elapsed * 5.0 + d.phase) * 0.14) * dt;
-      d.y += d.vy * dt;
-
-      const s = d.baseScale * Math.sin(life * Math.PI * 0.7 + 0.15);
-      this.dripDummy.position.set(d.x, d.y, d.z);
-      this.dripDummy.scale.set(s * 0.85, s * 1.35, s * 0.85);
-      this.dripDummy.updateMatrix();
-      this.dripMesh.setMatrixAt(i, this.dripDummy.matrix);
-    }
-    this.dripMesh.instanceMatrix.needsUpdate = true;
+    this.stepInstancedPool(dt, this.auraPool, this.auraMesh, true);
   }
 
-  private spawnInkDrip(playerX: number, playerY: number): void {
-    const slot = this.drips.find((d) => !d.active);
+  private updateUpwardDrips(dt: number, state: PlayerVisualState): void {
+    // Emit upward ink droplets when idle or moving slowly (|vx| < 1.0)
+    if (Math.abs(state.vx) < 1.0 && !state.isDashing) {
+      this.dripSpawnAccum += dt * 18.0;
+      while (this.dripSpawnAccum >= 1) {
+        this.dripSpawnAccum -= 1;
+        const slot = this.dripPool.find((d) => !d.active);
+        if (!slot) break;
+
+        slot.active = true;
+        slot.age = 0;
+        slot.maxAge = 0.72 + Math.random() * 0.65;
+        slot.x = state.x + (Math.random() - 0.5) * 0.42;
+        slot.y = state.y + 0.55 + Math.random() * 0.75;
+        slot.z = (Math.random() - 0.5) * 0.22;
+        slot.vx = (Math.random() - 0.5) * 0.16;
+        // Required upward drift: +0.5 to +1.3 units/s
+        slot.vy = 0.5 + Math.random() * 0.8;
+        slot.vz = 0;
+        slot.gravity = 0;
+        slot.drag = 0.2;
+        slot.scaleX = 0.55 + Math.random() * 0.65;
+        slot.scaleY = slot.scaleX * 1.45;
+        slot.phase = Math.random() * Math.PI * 2;
+      }
+    }
+
+    this.stepInstancedPool(dt, this.dripPool, this.dripMesh, true);
+  }
+
+  private updateSplashes(dt: number): void {
+    this.stepInstancedPool(dt, this.splashPool, this.splashMesh, false);
+  }
+
+  private stepInstancedPool(
+    dt: number,
+    pool: InkParticle[],
+    mesh: THREE.InstancedMesh,
+    swirlDrift: boolean
+  ): void {
+    for (let i = 0; i < pool.length; i++) {
+      const p = pool[i];
+      if (!p.active) {
+        this.tempDummy.position.set(0, -100, 0);
+        this.tempDummy.scale.setScalar(0.0001);
+        this.tempDummy.updateMatrix();
+        mesh.setMatrixAt(i, this.tempDummy.matrix);
+        continue;
+      }
+
+      p.age += dt;
+      if (p.age >= p.maxAge) {
+        p.active = false;
+        continue;
+      }
+
+      const life = 1 - p.age / p.maxAge;
+      if (p.gravity !== 0) {
+        p.vy -= p.gravity * dt;
+      }
+      if (p.drag > 0) {
+        const d = Math.exp(-p.drag * dt);
+        p.vx *= d;
+        p.vz *= d;
+      }
+
+      const swirl = swirlDrift ? Math.sin(this.elapsed * 5.4 + p.phase) * 0.16 : 0;
+      p.x += (p.vx + swirl) * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+
+      if (!swirlDrift && p.y < 0.015) {
+        p.y = 0.015;
+        p.vy = Math.abs(p.vy) * 0.2;
+        p.vx *= 0.6;
+      }
+
+      const envelope = swirlDrift
+        ? Math.sin(life * Math.PI * 0.72 + 0.14)
+        : life;
+      this.tempDummy.position.set(p.x, p.y, p.z);
+      this.tempDummy.scale.set(
+        p.scaleX * envelope,
+        p.scaleY * envelope,
+        p.scaleX * envelope
+      );
+      this.tempDummy.updateMatrix();
+      mesh.setMatrixAt(i, this.tempDummy.matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  private spawnSplashBurst(
+    x: number,
+    y: number,
+    count: number,
+    spreadVx: number,
+    spreadVy: number,
+    maxAgeBase: number
+  ): void {
+    for (let i = 0; i < count; i++) {
+      this.spawnInkSplash(
+        x + (Math.random() - 0.5) * 0.28,
+        y,
+        (Math.random() - 0.5) * spreadVx * 2,
+        0.5 + Math.random() * spreadVy,
+        maxAgeBase + Math.random() * 0.2
+      );
+    }
+  }
+
+  private spawnInkSplash(
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    maxAge: number
+  ): void {
+    const slot = this.splashPool.find((p) => !p.active);
     if (!slot) return;
 
     slot.active = true;
     slot.age = 0;
-    slot.maxAge = 0.75 + Math.random() * 0.7;
-    slot.x = playerX + (Math.random() - 0.5) * 0.44;
-    slot.y = playerY + 0.35 + Math.random() * 0.95;
-    slot.z = (Math.random() - 0.5) * 0.22;
-    slot.vx = (Math.random() - 0.5) * 0.18;
-    // Required upward drift: +0.4 to +1.1 units/s
-    slot.vy = 0.4 + Math.random() * 0.7;
-    slot.baseScale = 0.55 + Math.random() * 0.75;
-    slot.phase = Math.random() * Math.PI * 2;
+    slot.maxAge = maxAge;
+    slot.x = x;
+    slot.y = y;
+    slot.z = (Math.random() - 0.5) * 0.18;
+    slot.vx = vx;
+    slot.vy = vy;
+    slot.vz = (Math.random() - 0.5) * 1.4;
+    slot.gravity = 16.0;
+    slot.drag = 1.2;
+    slot.scaleX = 0.55 + Math.random() * 0.75;
+    slot.scaleY = slot.scaleX;
+    slot.phase = 0;
+  }
+
+  private spawnGroundRipple(x: number, y: number, maxScale: number): void {
+    const r = this.ripples[this.rippleCursor];
+    this.rippleCursor = (this.rippleCursor + 1) % this.ripples.length;
+
+    r.active = true;
+    r.age = 0;
+    r.maxAge = 0.32;
+    r.maxScale = maxScale;
+    r.mesh.visible = true;
+    r.mesh.position.set(x, y + 0.012, 0.04);
+    r.mesh.scale.setScalar(0.5);
+    r.material.opacity = 0.65;
+  }
+
+  private updateRipples(dt: number): void {
+    for (const r of this.ripples) {
+      if (!r.active) continue;
+      r.age += dt;
+      if (r.age >= r.maxAge) {
+        r.active = false;
+        r.mesh.visible = false;
+        continue;
+      }
+      const t = r.age / r.maxAge;
+      const ease = 1 - (1 - t) * (1 - t);
+      r.mesh.scale.setScalar(THREE.MathUtils.lerp(0.5, r.maxScale, ease));
+      r.material.opacity = 0.62 * (1 - t);
+    }
+  }
+
+  private emitSlashTipSplatters(
+    arc: ActiveSlashArc,
+    progress: number,
+    count: number
+  ): void {
+    const baseTheta =
+      arc.direction === 'right'
+        ? 0
+        : arc.direction === 'left'
+          ? Math.PI
+          : arc.direction === 'up'
+            ? Math.PI * 0.5
+            : -Math.PI * 0.5;
+
+    const sweepSign = arc.direction === 'left' ? -1 : 1;
+    const localAngle = THREE.MathUtils.lerp(-Math.PI * 0.45, Math.PI * 0.45, progress) * sweepSign;
+    const theta = baseTheta + localAngle;
+    const radius = SLASH_RANGE * 0.96;
+
+    const tipX = arc.originX + Math.cos(theta) * radius;
+    const tipY = arc.originY + Math.sin(theta) * radius;
+    const tanX = -Math.sin(theta) * sweepSign;
+    const tanY = Math.cos(theta) * sweepSign;
+
+    for (let i = 0; i < count; i++) {
+      const spd = 2.8 + Math.random() * 4.8;
+      this.spawnInkSplash(
+        tipX + (Math.random() - 0.5) * 0.14,
+        tipY + (Math.random() - 0.5) * 0.14,
+        (Math.cos(theta) * 0.45 + tanX * 0.75) * spd + (Math.random() - 0.5) * 1.4,
+        (Math.sin(theta) * 0.45 + tanY * 0.75) * spd + (Math.random() - 0.5) * 1.4,
+        0.22 + Math.random() * 0.18
+      );
+    }
   }
 
   private updateAfterimages(dt: number): void {
@@ -925,14 +1645,15 @@ export class PlayerVisuals {
       ghost.age += dt;
       if (ghost.age >= ghost.maxAge) {
         ghost.active = false;
-        ghost.mesh.visible = false;
+        ghost.group.visible = false;
         continue;
       }
       const fade = 1 - ghost.age / ghost.maxAge;
-      ghost.mesh.position.y += 0.25 * dt;
-      ghost.mesh.scale.setScalar(0.88 + fade * 0.14);
-      ghost.materials[0].opacity = 0.52 * fade * fade;
-      ghost.materials[1].opacity = 0.28 * fade * fade;
+      const charWrapper = ghost.group.children[0];
+      charWrapper.position.y += 0.18 * dt;
+      ghost.bodyMat.opacity = 0.55 * fade * fade;
+      ghost.maskMat.opacity = 0.34 * fade * fade;
+      ghost.capeMat.opacity = 0.48 * fade * fade;
     }
   }
 
@@ -945,7 +1666,14 @@ export class PlayerVisuals {
         arc.mesh.visible = false;
         continue;
       }
-      arc.material.uniforms.uProgress.value = arc.age / arc.duration;
+      const progress = arc.age / arc.duration;
+      arc.material.uniforms.uProgress.value = progress;
+
+      arc.splatterTimer += dt;
+      if (arc.splatterTimer >= 0.028) {
+        arc.splatterTimer = 0;
+        this.emitSlashTipSplatters(arc, progress, 3);
+      }
     }
   }
 }

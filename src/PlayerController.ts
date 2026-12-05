@@ -22,6 +22,8 @@ import {
   SLASH_COOLDOWN,
   SLASH_HALF_BREADTH,
   SLASH_RANGE,
+  TURN_SKID_DURATION,
+  TURN_SKID_SPEED_THRESHOLD,
 } from './constants';
 import { TouchInputSnapshot } from './MobileControls';
 import {
@@ -69,6 +71,10 @@ export class PlayerController {
   private dashTimer = 0;
   private dashCooldownTimer = 0;
   private afterimageTimer = 0;
+
+  // Weighty turn-around skid & landing feedback
+  public turnSkidTimer = 0;
+  private frameLandingImpactSpeed = 0;
 
   // Slash state
   private slashActiveTimer = 0;
@@ -174,6 +180,8 @@ export class PlayerController {
     this.airDashAvailable = true;
     this.dashTimer = 0;
     this.dashCooldownTimer = 0;
+    this.turnSkidTimer = 0;
+    this.frameLandingImpactSpeed = 0;
     this.slashActiveTimer = 0;
     this.slashCooldownTimer = 0;
     this.hitstopTimer = 0;
@@ -235,6 +243,7 @@ export class PlayerController {
       return;
     }
 
+    this.frameLandingImpactSpeed = 0;
     let firstSubstep = true;
     this.physics.stepAccumulator(frameDt, (fixedDt) => {
       const tickInput: UnifiedInputFrame = firstSubstep
@@ -259,9 +268,11 @@ export class PlayerController {
       facing: this.facing,
       isGrounded: this.state.isGrounded,
       isDashing: this.isDashing,
+      isSkidding: this.turnSkidTimer > 0,
       isSlashing: this.slashActiveTimer > 0,
       slashDirection: this.slashDirection,
       slashTimer: this.slashActiveTimer,
+      landingImpactSpeed: this.frameLandingImpactSpeed,
     });
   }
 
@@ -276,6 +287,7 @@ export class PlayerController {
   ): void {
     this.dashCooldownTimer = Math.max(0, this.dashCooldownTimer - dt);
     this.slashCooldownTimer = Math.max(0, this.slashCooldownTimer - dt);
+    this.turnSkidTimer = Math.max(0, this.turnSkidTimer - dt);
 
     // 1. Trigger Ink Dash
     if (
@@ -288,6 +300,7 @@ export class PlayerController {
         this.facing = input.moveX > 0 ? 1 : -1;
       }
       this.isDashing = true;
+      this.turnSkidTimer = 0;
       this.dashTimer = DASH_DURATION;
       this.dashCooldownTimer = DASH_COOLDOWN;
       this.afterimageTimer = 0;
@@ -350,12 +363,33 @@ export class PlayerController {
         this.state.vx = this.facing * MAX_RUN_SPEED;
       }
     } else {
+      // Detect weighty turn-around skid when reversing direction at high ground speed
+      if (
+        this.state.isGrounded &&
+        input.moveX !== 0 &&
+        Math.abs(this.state.vx) >= TURN_SKID_SPEED_THRESHOLD &&
+        Math.sign(input.moveX) !== Math.sign(this.state.vx) &&
+        this.turnSkidTimer <= 0
+      ) {
+        const prevDir = Math.sign(this.state.vx) as 1 | -1;
+        this.turnSkidTimer = TURN_SKID_DURATION;
+        this.visuals?.onTurnSkid(this.state.x, this.state.y, prevDir);
+      }
+
       if (input.moveX !== 0) {
         this.facing = input.moveX > 0 ? 1 : -1;
+      } else {
+        this.turnSkidTimer = 0;
       }
 
       const targetVx = input.moveX * MAX_RUN_SPEED;
-      if (input.moveX !== 0) {
+      if (this.turnSkidTimer > 0 && this.state.isGrounded) {
+        // Brief heavy plant/skid deceleration before launching in the opposite direction
+        this.state.vx = moveTowards(this.state.vx, 0, GROUND_DECEL * 1.45 * dt);
+        if (Math.abs(this.state.vx) < 0.25) {
+          this.turnSkidTimer = 0;
+        }
+      } else if (input.moveX !== 0) {
         const accel = this.state.isGrounded ? GROUND_ACCEL : AIR_ACCEL;
         this.state.vx = moveTowards(this.state.vx, targetVx, accel * dt);
       } else {
@@ -368,8 +402,10 @@ export class PlayerController {
 
       if (this.physics.canConsumeJump(this.state)) {
         this.physics.consumeJump(this.state);
+        this.turnSkidTimer = 0;
         this.state.vy = JUMP_VELOCITY;
         prevVy = JUMP_VELOCITY;
+        this.visuals?.onJumpLaunch(this.state.x, this.state.y);
       }
 
       // Variable jump height cut
@@ -384,9 +420,18 @@ export class PlayerController {
       this.state.vy = Math.max(MAX_FALL_SPEED, this.state.vy - gravity * dt);
     }
 
+    const preCollideGrounded = this.state.isGrounded;
+    const preCollideVy = this.state.vy;
     const dx = 0.5 * (prevVx + this.state.vx) * dt;
     const dy = 0.5 * (prevVy + this.state.vy) * dt;
     this.physics.moveAndCollide(this.state, dx, dy);
+
+    if (!preCollideGrounded && this.state.isGrounded && preCollideVy < -1.0) {
+      this.frameLandingImpactSpeed = Math.max(
+        this.frameLandingImpactSpeed,
+        Math.abs(preCollideVy)
+      );
+    }
 
     if (this.isDashing && (this.state.hitWallLeft || this.state.hitWallRight)) {
       this.isDashing = false;
@@ -395,6 +440,8 @@ export class PlayerController {
 
     if (this.state.isGrounded) {
       this.airDashAvailable = true;
+    } else {
+      this.turnSkidTimer = 0;
     }
   }
 
