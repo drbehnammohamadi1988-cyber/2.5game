@@ -1,0 +1,22 @@
+{
+  "name": "lacuna-2.5game",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "LACUNA: The Living Erratum — 2.5D Physics & Combat Test Sandbox",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "three": "^0.172.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.172.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vitest": "^3.0.5"
+  }
+}
