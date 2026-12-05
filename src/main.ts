@@ -9,76 +9,145 @@ import {
   CAMERA_SMOOTH_Y,
   CAMERA_Y_OFFSET,
   CAMERA_Z,
+  HITS_PER_INK_PIP,
+  MAX_INK_PIPS,
+  PLAYER_MAX_LINES,
   PLAYER_SPAWN_X,
   PLAYER_SPAWN_Y,
 } from './constants';
 import { MobileControls } from './MobileControls';
 import { PhysicsWorld } from './PhysicsWorld';
-import { PlayerController } from './PlayerController';
+import { PlayerController, PlayerHudTelemetry } from './PlayerController';
 import { PlayerVisuals } from './PlayerVisuals';
 import { TestArena } from './TestArena';
 
 function createHud(): {
-  update: (
-    x: number,
-    y: number,
-    airDashReady: boolean,
-    pogoCount: number,
-    dummyHits: number
-  ) => void;
+  update: (tel: PlayerHudTelemetry, arenaHits: number) => void;
 } {
   const hud = document.createElement('div');
   hud.className = 'lacuna-hud';
 
+  let linesHtml = '';
+  for (let i = 0; i < PLAYER_MAX_LINES; i++) {
+    linesHtml += `<span class="lacuna-line-bar" data-line="${i}"></span>`;
+  }
+
+  let pipsHtml = '';
+  for (let i = 0; i < MAX_INK_PIPS; i++) {
+    pipsHtml += `<span class="lacuna-ink-pip" data-pip="${i}"><span class="lacuna-ink-pip-fill"></span></span>`;
+  }
+
   hud.innerHTML = `
     <div class="lacuna-title-card">
       <span class="lacuna-title">LACUNA</span>
-      <span class="lacuna-subtitle">The Living Erratum · 120Hz Sandbox</span>
+      <span class="lacuna-subtitle">The Living Erratum · Weeping Cistern</span>
+    </div>
+    <div class="lacuna-vitals-row">
+      <div class="lacuna-lines-group" title="Lines (HP)">
+        <span class="lacuna-vital-label">LINES</span>
+        ${linesHtml}
+      </div>
+      <div class="lacuna-ink-group" title="Ink Pips (9 hits = 3 Pips)">
+        <span class="lacuna-vital-label">INK</span>
+        ${pipsHtml}
+      </div>
     </div>
     <div class="lacuna-telemetry">
       <div class="lacuna-pill">
         <span class="lacuna-dot" id="hud-dash-dot"></span>
-        <span id="hud-dash-label">INK DASH</span>
+        <span>DASH</span>
       </div>
-      <div class="lacuna-pill" id="hud-pos">X -12.0 · Y 0.0</div>
+      <div class="lacuna-pill" id="hud-hits">HITS 0</div>
       <div class="lacuna-pill" id="hud-pogo">POGO 0</div>
-      <div class="lacuna-pill" id="hud-dummy">HITS 0</div>
+      <div class="lacuna-pill" id="hud-pos">X -11.0 · Y 0.0</div>
+      <div class="lacuna-pill is-transcribe-alert" id="hud-torn" style="display:none">TORN LINE · HOLD A</div>
     </div>
     <div class="lacuna-keys-hint">
-      Move: A/D or ←/→ · Aim: W/S or ↑/↓ · Jump: Space/Z · Slash: X/J · Dash: C/Shift · Reset: R
+      Move/Aim: ←/→/↑/↓ · Jump: Z/Space · Slash: X/J · Dash: C/Shift · Transcribe: A · Reset: R
     </div>
   `;
 
   document.body.appendChild(hud);
 
-  const dashDot = hud.querySelector('#hud-dash-dot') as HTMLSpanElement;
-  const posEl = hud.querySelector('#hud-pos') as HTMLDivElement;
-  const pogoEl = hud.querySelector('#hud-pogo') as HTMLDivElement;
-  const dummyEl = hud.querySelector('#hud-dummy') as HTMLDivElement;
+  const lineBars = Array.from(hud.querySelectorAll('.lacuna-line-bar')) as HTMLSpanElement[];
+  const pipEls = Array.from(hud.querySelectorAll('.lacuna-ink-pip')) as HTMLSpanElement[];
+  const pipFills = pipEls.map(
+    (p) => p.querySelector('.lacuna-ink-pip-fill') as HTMLSpanElement
+  );
 
-  let prevPos = '';
-  let prevPogo = -1;
-  let prevDummy = -1;
+  const dashDot = hud.querySelector('#hud-dash-dot') as HTMLSpanElement;
+  const hitsEl = hud.querySelector('#hud-hits') as HTMLDivElement;
+  const pogoEl = hud.querySelector('#hud-pogo') as HTMLDivElement;
+  const posEl = hud.querySelector('#hud-pos') as HTMLDivElement;
+  const tornEl = hud.querySelector('#hud-torn') as HTMLDivElement;
+
+  let prevLines = -1;
+  let prevInkCharge = -1;
   let prevDashReady = true;
+  let prevHits = -1;
+  let prevPogo = -1;
+  let prevPos = '';
+  let prevTornText = '';
 
   return {
-    update(x, y, airDashReady, pogoCount, dummyHits) {
-      if (airDashReady !== prevDashReady) {
-        prevDashReady = airDashReady;
-        dashDot.classList.toggle('is-spent', !airDashReady);
+    update(tel, arenaHits) {
+      if (tel.lines !== prevLines) {
+        prevLines = tel.lines;
+        for (let i = 0; i < lineBars.length; i++) {
+          lineBars[i].classList.toggle('is-lost', i >= tel.lines);
+        }
       }
-      const nextPos = `X ${x.toFixed(1)} · Y ${y.toFixed(1)}`;
+
+      if (tel.inkCharge !== prevInkCharge) {
+        prevInkCharge = tel.inkCharge;
+        for (let i = 0; i < pipEls.length; i++) {
+          const pipProgress = Math.max(
+            0,
+            Math.min(1, (tel.inkCharge - i * HITS_PER_INK_PIP) / HITS_PER_INK_PIP)
+          );
+          pipFills[i].style.transform = `scaleY(${pipProgress.toFixed(2)})`;
+          pipEls[i].classList.toggle('is-full', pipProgress >= 1);
+        }
+      }
+
+      if (tel.airDashReady !== prevDashReady) {
+        prevDashReady = tel.airDashReady;
+        dashDot.classList.toggle('is-spent', !tel.airDashReady);
+      }
+
+      const displayHits = Math.max(tel.slashHits, arenaHits);
+      if (displayHits !== prevHits) {
+        prevHits = displayHits;
+        hitsEl.textContent = `HITS ${displayHits}`;
+      }
+
+      if (tel.pogoCount !== prevPogo) {
+        prevPogo = tel.pogoCount;
+        pogoEl.textContent = `POGO ${tel.pogoCount}`;
+      }
+
+      const nextPos = `X ${tel.x.toFixed(1)} · Y ${tel.y.toFixed(1)}`;
       if (nextPos !== prevPos) {
         prevPos = nextPos;
         posEl.textContent = nextPos;
       }
-      if (pogoCount !== prevPogo) {
-        prevPogo = pogoCount;
-        pogoEl.textContent = `POGO ${pogoCount}`;
-      }
-      if (dummyHits !== prevDummy) {
-        prevDummy = dummyHits;
-        dummyEl.textContent = `HITS ${dummyHits}`;
+
+      const nextTorn = !tel.tornLineActive
+        ? ''
+        : tel.transcribeProgress > 0.02
+          ? `TRANSCRIBING ${Math.round(tel.transcribeProgress * 100)}%`
+          : tel.inkPips > 0
+            ? 'TORN LINE · HOLD A'
+            : 'TORN LINE (NEED 1 INK PIP)';
+
+      if (nextTorn !== prevTornText) {
+        prevTornText = nextTorn;
+        if (nextTorn) {
+          tornEl.style.display = 'inline-flex';
+          tornEl.textContent = nextTorn;
+        } else {
+          tornEl.style.display = 'none';
+        }
       }
     },
   };
@@ -94,6 +163,8 @@ function main(): void {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
   container.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
@@ -105,12 +176,10 @@ function main(): void {
     120
   );
 
-  // Physics, Arena, Character Visuals, Controller, and Mobile Multi-Touch Overlay
   const physics = new PhysicsWorld();
   const arena = new TestArena(scene, physics);
   const visuals = new PlayerVisuals(scene);
 
-  // Camera rig state
   let camX = PLAYER_SPAWN_X + CAMERA_LOOK_AHEAD_X;
   let camY = PLAYER_SPAWN_Y + CAMERA_Y_OFFSET;
   let lookAheadX = CAMERA_LOOK_AHEAD_X;
@@ -146,7 +215,6 @@ function main(): void {
   const computeResponsiveCameraZ = (): number => {
     const aspect = window.innerWidth / Math.max(window.innerHeight, 1);
     if (aspect < 1.0) {
-      // Pull Z slightly back on portrait phones so chasms & pogo lanterns remain cleanly framed
       return CAMERA_Z * Math.min(1.58, 1.12 / Math.max(aspect, 0.45));
     }
     return CAMERA_Z;
@@ -181,14 +249,18 @@ function main(): void {
     }
 
     const touchSnapshot = mobileControls.consumeSnapshot();
-    controller.updateFrame(frameDt, touchSnapshot, arena.getCombatTargets());
+    controller.updateFrame(
+      frameDt,
+      touchSnapshot,
+      arena.getCombatTargets(),
+      arena.getActiveHazards()
+    );
 
-    // Keep arena animations crisp unless inside 45ms hitstop freeze
     if (controller.hitstopTimer <= 0) {
-      arena.update(frameDt);
+      arena.update(frameDt, controller.state.x, controller.state.y);
     }
+    arena.syncTornLine(controller.getTornLineRenderState());
 
-    // Smooth damped 2.5D camera with facing look-ahead & directional hit shake
     const targetLookAhead = controller.facing * CAMERA_LOOK_AHEAD_X;
     lookAheadX = THREE.MathUtils.lerp(
       lookAheadX,
@@ -198,8 +270,8 @@ function main(): void {
 
     const desiredX = THREE.MathUtils.clamp(
       controller.state.x + lookAheadX,
-      -13.5,
-      19.5
+      -11.5,
+      20.5
     );
     const desiredY = Math.max(2.2, controller.state.y + CAMERA_Y_OFFSET);
 
@@ -219,14 +291,7 @@ function main(): void {
     camera.position.set(camX + offsetX, camY + offsetY, activeCameraZ);
     camera.lookAt(camX + offsetX * 0.3, camY - 0.35 + offsetY * 0.3, 0);
 
-    const tel = controller.getTelemetry();
-    hud.update(
-      tel.x,
-      tel.y,
-      tel.airDashReady,
-      tel.pogoCount,
-      arena.getDummyHitCount()
-    );
+    hud.update(controller.getTelemetry(), arena.getTotalHitCount());
 
     renderer.render(scene, camera);
   };

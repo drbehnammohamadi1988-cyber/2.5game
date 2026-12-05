@@ -10,18 +10,26 @@ import {
   GROUND_ACCEL,
   GROUND_DECEL,
   HITSTOP_DURATION,
+  HITS_PER_INK_PIP,
   JUMP_CUT_MULTIPLIER,
   JUMP_VELOCITY,
   MAX_FALL_SPEED,
+  MAX_INK_CHARGE,
   MAX_RUN_SPEED,
   PLAYER_HEIGHT,
+  PLAYER_INVULN_DURATION,
+  PLAYER_MAX_LINES,
   PLAYER_SPAWN_X,
   PLAYER_SPAWN_Y,
   POGO_VELOCITY,
   SLASH_ACTIVE_DURATION,
   SLASH_COOLDOWN,
+  SLASH_DAMAGE,
   SLASH_HALF_BREADTH,
   SLASH_RANGE,
+  TORN_LINE_DURATION,
+  TORN_LINE_RADIUS,
+  TRANSCRIBE_HOLD_DURATION,
   TURN_SKID_DURATION,
   TURN_SKID_SPEED_THRESHOLD,
 } from './constants';
@@ -30,11 +38,12 @@ import {
   AABB,
   aabbOverlaps,
   createPlayerPhysicsState,
+  getPlayerAABB,
   PhysicsWorld,
   PlayerPhysicsState,
 } from './PhysicsWorld';
 import { PlayerVisuals, SlashDirection } from './PlayerVisuals';
-import { CombatTarget } from './TestArena';
+import { CombatTarget, EnemyHazard, TornLineRenderState } from './TestArena';
 
 export interface UnifiedInputFrame {
   moveX: number; // -1, 0, +1
@@ -43,6 +52,14 @@ export interface UnifiedInputFrame {
   jumpJustReleased: boolean;
   dashJustPressed: boolean;
   slashJustPressed: boolean;
+  transcribeHeld?: boolean;
+}
+
+export interface TornLineState {
+  active: boolean;
+  x: number;
+  y: number;
+  timer: number;
 }
 
 export interface PlayerHudTelemetry {
@@ -52,14 +69,21 @@ export interface PlayerHudTelemetry {
   vy: number;
   isGrounded: boolean;
   airDashReady: boolean;
-  dashCooldown: number;
-  lastSlashDir: SlashDirection | null;
+  lines: number;
+  maxLines: number;
+  inkCharge: number; // 0..9 (3 per pip)
+  inkPips: number; // 0..3
+  slashHits: number;
   pogoCount: number;
+  tornLineActive: boolean;
+  transcribeProgress: number;
 }
 
 /**
- * Unified Keyboard + Multi-Touch input state machine governing movement,
- * variable jump, Ink Dash, 4-directional Stylus Slash, Pogo reset, and Hitstop.
+ * Unified Keyboard + Multi-Touch input state machine governing:
+ * - 120Hz swept-AABB movement, variable jump, coyote time, jump buffer, Ink Dash
+ * - 4-directional Stylus Slash (10 dmg), Pogo bounce & air-dash reset, shield deflection
+ * - 5 Lines (HP), 1.2s invulnerability, 3 Ink Pips (9 hits), & 0.65s Floating Torn Line Transcription
  */
 export class PlayerController {
   public readonly state: PlayerPhysicsState;
@@ -80,9 +104,22 @@ export class PlayerController {
   private slashActiveTimer = 0;
   private slashCooldownTimer = 0;
   private slashDirection: SlashDirection = 'right';
-  private lastSlashDir: SlashDirection | null = null;
   private readonly hitTargetIds = new Set<string>();
   private pogoCount = 0;
+  public slashHitCount = 0;
+
+  // Lines (HP), Ink Meter, Invulnerability & Floating Torn Line Transcription
+  public lines = PLAYER_MAX_LINES;
+  public inkCharge = 0; // 0..9 (each 3 = 1 Ink Pip)
+  public invulnTimer = 0;
+  public readonly tornLine: TornLineState = {
+    active: false,
+    x: 0,
+    y: 0,
+    timer: 0,
+  };
+  public transcribeTimer = 0;
+  public isTranscribing = false;
 
   // Hitstop freeze
   public hitstopTimer = 0;
@@ -129,7 +166,12 @@ export class PlayerController {
 
       if (e.code === 'Space' || e.code === 'KeyZ' || e.code === 'KeyK') {
         this.keyJumpPressed = true;
-      } else if (e.code === 'KeyC' || e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.code === 'KeyL') {
+      } else if (
+        e.code === 'KeyC' ||
+        e.code === 'ShiftLeft' ||
+        e.code === 'ShiftRight' ||
+        e.code === 'KeyL'
+      ) {
         this.keyDashPressed = true;
       } else if (e.code === 'KeyX' || e.code === 'KeyJ') {
         this.keySlashPressed = true;
@@ -186,7 +228,14 @@ export class PlayerController {
     this.slashCooldownTimer = 0;
     this.hitstopTimer = 0;
     this.pogoCount = 0;
-    this.lastSlashDir = null;
+    this.slashHitCount = 0;
+    this.lines = PLAYER_MAX_LINES;
+    this.inkCharge = 0;
+    this.invulnTimer = 0;
+    this.tornLine.active = false;
+    this.tornLine.timer = 0;
+    this.transcribeTimer = 0;
+    this.isTranscribing = false;
     this.hitTargetIds.clear();
     this.physics.resetAccumulator();
     this.visuals?.snapCapeTo(this.state.x, this.state.y, this.facing);
@@ -194,8 +243,8 @@ export class PlayerController {
   }
 
   public gatherUnifiedInput(touch: TouchInputSnapshot | null): UnifiedInputFrame {
-    const left = this.heldKeys.has('ArrowLeft') || this.heldKeys.has('KeyA');
-    const right = this.heldKeys.has('ArrowRight') || this.heldKeys.has('KeyD');
+    const left = this.heldKeys.has('ArrowLeft');
+    const right = this.heldKeys.has('ArrowRight');
     const up = this.heldKeys.has('ArrowUp') || this.heldKeys.has('KeyW');
     const down = this.heldKeys.has('ArrowDown') || this.heldKeys.has('KeyS');
 
@@ -207,6 +256,11 @@ export class PlayerController {
       if (aimY === 0) aimY = touch.aimY;
     }
 
+    const transcribeHeld =
+      this.heldKeys.has('KeyA') ||
+      this.heldKeys.has('KeyH') ||
+      (touch?.transcribeHeld ?? false);
+
     const input: UnifiedInputFrame = {
       moveX: Math.max(-1, Math.min(1, moveX)),
       aimY: Math.max(-1, Math.min(1, aimY)),
@@ -214,6 +268,7 @@ export class PlayerController {
       jumpJustReleased: this.keyJumpReleased || (touch?.jumpJustReleased ?? false),
       dashJustPressed: this.keyDashPressed || (touch?.dashJustPressed ?? false),
       slashJustPressed: this.keySlashPressed || (touch?.slashJustPressed ?? false),
+      transcribeHeld,
     };
 
     this.keyJumpPressed = false;
@@ -223,19 +278,16 @@ export class PlayerController {
     return input;
   }
 
-  /**
-   * Advances simulation for one render frame (handling 45ms hitstop freeze and 120Hz substeps).
-   */
   public updateFrame(
     frameDt: number,
     touch: TouchInputSnapshot | null,
-    targets: readonly CombatTarget[]
+    targets: readonly CombatTarget[],
+    hazards: readonly EnemyHazard[] = []
   ): void {
     const input = this.gatherUnifiedInput(touch);
 
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - frameDt);
-      // Preserve edge-triggered inputs pressed during 45ms hitstop for the next simulation tick
       if (input.jumpJustPressed) this.keyJumpPressed = true;
       if (input.jumpJustReleased) this.keyJumpReleased = true;
       if (input.dashJustPressed) this.keyDashPressed = true;
@@ -255,9 +307,10 @@ export class PlayerController {
             jumpJustReleased: false,
             dashJustPressed: false,
             slashJustPressed: false,
+            transcribeHeld: input.transcribeHeld,
           };
       firstSubstep = false;
-      this.stepFixed(fixedDt, tickInput, targets);
+      this.stepFixed(fixedDt, tickInput, targets, hazards);
     });
 
     this.visuals?.update(frameDt, {
@@ -273,21 +326,24 @@ export class PlayerController {
       slashDirection: this.slashDirection,
       slashTimer: this.slashActiveTimer,
       landingImpactSpeed: this.frameLandingImpactSpeed,
+      isInvulnerable: this.invulnTimer > 0,
+      isTranscribing: this.isTranscribing,
     });
   }
 
-  /**
-   * Executes one exact 120Hz physics & combat simulation substep.
-   * Exposed publicly for deterministic unit testing.
-   */
   public stepFixed(
     dt: number,
     input: UnifiedInputFrame,
-    targets: readonly CombatTarget[]
+    targets: readonly CombatTarget[],
+    hazards: readonly EnemyHazard[] = []
   ): void {
     this.dashCooldownTimer = Math.max(0, this.dashCooldownTimer - dt);
     this.slashCooldownTimer = Math.max(0, this.slashCooldownTimer - dt);
     this.turnSkidTimer = Math.max(0, this.turnSkidTimer - dt);
+    this.invulnTimer = Math.max(0, this.invulnTimer - dt);
+
+    // Update Floating Torn Line & Transcription
+    this.stepTornLineAndTranscribe(dt, Boolean(input.transcribeHeld));
 
     // 1. Trigger Ink Dash
     if (
@@ -327,7 +383,6 @@ export class PlayerController {
         this.slashDirection = this.facing === 1 ? 'right' : 'left';
       }
 
-      this.lastSlashDir = this.slashDirection;
       this.slashActiveTimer = SLASH_ACTIVE_DURATION;
       this.slashCooldownTimer = SLASH_COOLDOWN;
       this.hitTargetIds.clear();
@@ -363,7 +418,6 @@ export class PlayerController {
         this.state.vx = this.facing * MAX_RUN_SPEED;
       }
     } else {
-      // Detect weighty turn-around skid when reversing direction at high ground speed
       if (
         this.state.isGrounded &&
         input.moveX !== 0 &&
@@ -382,9 +436,9 @@ export class PlayerController {
         this.turnSkidTimer = 0;
       }
 
-      const targetVx = input.moveX * MAX_RUN_SPEED;
+      const moveScale = this.isTranscribing ? 0.25 : 1.0;
+      const targetVx = input.moveX * MAX_RUN_SPEED * moveScale;
       if (this.turnSkidTimer > 0 && this.state.isGrounded) {
-        // Brief heavy plant/skid deceleration before launching in the opposite direction
         this.state.vx = moveTowards(this.state.vx, 0, GROUND_DECEL * 1.45 * dt);
         if (Math.abs(this.state.vx) < 0.25) {
           this.turnSkidTimer = 0;
@@ -414,7 +468,6 @@ export class PlayerController {
         prevVy = this.state.vy;
       }
 
-      // Gravity with 1.4x fall multiplier & terminal velocity clamp
       const gravity =
         this.state.vy < 0 ? BASE_GRAVITY * FALL_GRAVITY_MULTIPLIER : BASE_GRAVITY;
       this.state.vy = Math.max(MAX_FALL_SPEED, this.state.vy - gravity * dt);
@@ -443,21 +496,123 @@ export class PlayerController {
     } else {
       this.turnSkidTimer = 0;
     }
+
+    // 5. Evaluate Enemy Hazards (Lines & Torn Line detachment)
+    if (hazards.length > 0 && this.invulnTimer <= 0 && !this.isDashing) {
+      const pBox = getPlayerAABB(this.state);
+      for (const h of hazards) {
+        if (aabbOverlaps(pBox, h.aabb)) {
+          this.applyDamage(h.damage, h.sourceX);
+          break;
+        }
+      }
+    }
+  }
+
+  private stepTornLineAndTranscribe(dt: number, transcribeHeld: boolean): void {
+    if (!this.tornLine.active) {
+      this.transcribeTimer = 0;
+      this.isTranscribing = false;
+      return;
+    }
+
+    this.tornLine.timer -= dt;
+    if (this.tornLine.timer <= 0) {
+      this.tornLine.active = false;
+      this.tornLine.timer = 0;
+      this.transcribeTimer = 0;
+      this.isTranscribing = false;
+      return;
+    }
+
+    const dist = Math.hypot(
+      this.state.x - this.tornLine.x,
+      this.state.y + PLAYER_HEIGHT * 0.5 - this.tornLine.y
+    );
+    const insideLine = dist <= TORN_LINE_RADIUS;
+    const hasInkPip = this.inkCharge >= HITS_PER_INK_PIP;
+    const needsHeal = this.lines < PLAYER_MAX_LINES;
+
+    if (transcribeHeld && insideLine && hasInkPip && needsHeal) {
+      this.isTranscribing = true;
+      this.transcribeTimer += dt;
+      if (this.transcribeTimer >= TRANSCRIBE_HOLD_DURATION) {
+        this.inkCharge = Math.max(0, this.inkCharge - HITS_PER_INK_PIP);
+        this.lines = Math.min(PLAYER_MAX_LINES, this.lines + 1);
+        this.tornLine.active = false;
+        this.tornLine.timer = 0;
+        this.transcribeTimer = 0;
+        this.isTranscribing = false;
+        this.visuals?.onTranscribeSuccess(this.state.x, this.state.y);
+      }
+    } else {
+      this.isTranscribing = false;
+      this.transcribeTimer = Math.max(0, this.transcribeTimer - dt * 2.5);
+    }
+  }
+
+  public applyDamage(damage: number, sourceX: number): void {
+    if (this.invulnTimer > 0) return;
+
+    this.lines = Math.max(0, this.lines - damage);
+    this.invulnTimer = PLAYER_INVULN_DURATION;
+    this.hitstopTimer = HITSTOP_DURATION;
+
+    // Detach glowing handwritten Torn Line at impact spot for 6.0s
+    this.tornLine.active = true;
+    this.tornLine.x = this.state.x;
+    this.tornLine.y = this.state.y + 1.05;
+    this.tornLine.timer = TORN_LINE_DURATION;
+    this.transcribeTimer = 0;
+
+    // Knockback away from threat
+    const knockDir = this.state.x >= sourceX ? 1 : -1;
+    this.state.vx = knockDir * 5.2;
+    this.state.vy = 6.2;
+    this.state.isGrounded = false;
+    this.isDashing = false;
+    this.dashTimer = 0;
+
+    this.visuals?.onPlayerDamaged(this.state.x, this.state.y);
+    this.onImpactShake?.(knockDir, 0.5, false);
+
+    if (this.lines <= 0) {
+      this.reset();
+    }
   }
 
   private evaluateSlashHits(targets: readonly CombatTarget[]): void {
     const slashBox = this.getSlashAABB(this.slashDirection);
     for (const target of targets) {
+      if (!target.isActive) continue;
       if (this.hitTargetIds.has(target.id)) continue;
       if (!aabbOverlaps(slashBox, target.aabb)) continue;
 
       this.hitTargetIds.add(target.id);
-      target.onHit(this.slashDirection);
+      const outcome = target.onHit(
+        this.slashDirection,
+        SLASH_DAMAGE,
+        this.state.x,
+        this.state.y
+      );
+      if (!outcome.hit) continue;
 
-      // Hitstop freeze on impact
       this.hitstopTimer = HITSTOP_DURATION;
 
-      const isPogo = this.slashDirection === 'down' && target.isPogoable;
+      if (outcome.deflected) {
+        // Metallic shield deflection recoil
+        const away = this.state.x >= target.centerX ? 1 : -1;
+        this.state.vx = away * 4.4;
+        this.onImpactShake?.(-away, 0, false);
+        continue;
+      }
+
+      if (outcome.grantsInk) {
+        this.slashHitCount++;
+        this.inkCharge = Math.min(MAX_INK_CHARGE, this.inkCharge + 1);
+      }
+
+      const isPogo = this.slashDirection === 'down' && outcome.pogoable;
       if (isPogo) {
         this.state.vy = POGO_VELOCITY;
         this.state.isGrounded = false;
@@ -512,6 +667,18 @@ export class PlayerController {
     }
   }
 
+  public getTornLineRenderState(): TornLineRenderState {
+    return {
+      active: this.tornLine.active,
+      x: this.tornLine.x,
+      y: this.tornLine.y,
+      remainingRatio: this.tornLine.active
+        ? Math.max(0, this.tornLine.timer / TORN_LINE_DURATION)
+        : 0,
+      transcribeProgress: Math.min(1, this.transcribeTimer / TRANSCRIBE_HOLD_DURATION),
+    };
+  }
+
   public getTelemetry(): PlayerHudTelemetry {
     return {
       x: this.state.x,
@@ -520,9 +687,14 @@ export class PlayerController {
       vy: this.state.vy,
       isGrounded: this.state.isGrounded,
       airDashReady: this.airDashAvailable,
-      dashCooldown: this.dashCooldownTimer,
-      lastSlashDir: this.lastSlashDir,
+      lines: this.lines,
+      maxLines: PLAYER_MAX_LINES,
+      inkCharge: this.inkCharge,
+      inkPips: Math.floor(this.inkCharge / HITS_PER_INK_PIP),
+      slashHits: this.slashHitCount,
       pogoCount: this.pogoCount,
+      tornLineActive: this.tornLine.active,
+      transcribeProgress: Math.min(1, this.transcribeTimer / TRANSCRIBE_HOLD_DURATION),
     };
   }
 }

@@ -8,6 +8,7 @@ export interface TouchInputSnapshot {
   jumpJustReleased: boolean;
   slashJustPressed: boolean;
   dashJustPressed: boolean;
+  transcribeHeld: boolean;
 }
 
 const TAN_VERTICAL_THRESHOLD = Math.tan((STICK_VERTICAL_TILT_DEG * Math.PI) / 180);
@@ -15,7 +16,7 @@ const TAN_VERTICAL_THRESHOLD = Math.tan((STICK_VERTICAL_TILT_DEG * Math.PI) / 18
 /**
  * Responsive multi-touch overlay using PointerEvent with pointerId isolation.
  * - Left: 8-way translucent ink virtual thumbstick with >35° vertical tilt detection
- * - Right: Ergonomic JUMP, SLASH, and DASH buttons
+ * - Right: Ergonomic JUMP (Z), SLASH (X), DASH (C), and TRANSCRIBE (A) buttons
  * - Top Corner: Minimalist Reset (R) and Touch UI Toggle controls
  */
 export class MobileControls {
@@ -28,6 +29,7 @@ export class MobileControls {
   private readonly jumpBtn: HTMLButtonElement;
   private readonly slashBtn: HTMLButtonElement;
   private readonly dashBtn: HTMLButtonElement;
+  private readonly transcribeBtn: HTMLButtonElement;
   private readonly toggleBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
 
@@ -36,10 +38,12 @@ export class MobileControls {
   private jumpPointerId: number | null = null;
   private slashPointerId: number | null = null;
   private dashPointerId: number | null = null;
+  private transcribePointerId: number | null = null;
 
   private moveX = 0;
   private aimY = 0;
   private jumpHeld = false;
+  private transcribeHeld = false;
   private queuedJumpPress = false;
   private queuedJumpRelease = false;
   private queuedSlashPress = false;
@@ -54,7 +58,7 @@ export class MobileControls {
     this.root = document.createElement('div');
     this.root.className = 'lacuna-controls-root';
 
-    // Top-right minimalist corner bar (Reset + Touch UI Toggle)
+    // Top-right minimalist corner bar (Touch UI Toggle + Reset)
     const topBar = document.createElement('div');
     topBar.className = 'lacuna-top-bar';
 
@@ -106,15 +110,16 @@ export class MobileControls {
     this.stickBase.appendChild(this.stickKnob);
     stickZone.appendChild(this.stickBase);
 
-    // Right Ergonomic Action Cluster (DASH above JUMP + SLASH)
+    // Right Ergonomic Action Cluster (JUMP, SLASH, DASH, TRANSCRIBE)
     const actionCluster = document.createElement('div');
     actionCluster.className = 'lacuna-action-cluster';
 
+    this.transcribeBtn = this.createActionButton('HEAL', 'lacuna-btn-transcribe', 'A');
     this.dashBtn = this.createActionButton('DASH', 'lacuna-btn-dash', 'C');
     this.slashBtn = this.createActionButton('SLASH', 'lacuna-btn-slash', 'X');
     this.jumpBtn = this.createActionButton('JUMP', 'lacuna-btn-jump', 'Z');
 
-    actionCluster.append(this.dashBtn, this.slashBtn, this.jumpBtn);
+    actionCluster.append(this.transcribeBtn, this.dashBtn, this.slashBtn, this.jumpBtn);
 
     this.touchLayer.append(stickZone, actionCluster);
     this.root.appendChild(this.touchLayer);
@@ -198,7 +203,7 @@ export class MobileControls {
     stickZone.addEventListener('pointerup', releaseStick);
     stickZone.addEventListener('pointercancel', releaseStick);
 
-    // JUMP button (triggers jump on pointerdown and variable jump cut on pointerup)
+    // JUMP button
     this.jumpBtn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       if (this.jumpPointerId !== null) return;
@@ -259,6 +264,26 @@ export class MobileControls {
     };
     this.dashBtn.addEventListener('pointerup', releaseDash);
     this.dashBtn.addEventListener('pointercancel', releaseDash);
+
+    // TRANSCRIBE (HEAL / A) hold button
+    this.transcribeBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (this.transcribePointerId !== null) return;
+      this.transcribePointerId = e.pointerId;
+      this.safeSetCapture(this.transcribeBtn, e.pointerId);
+      this.transcribeHeld = true;
+      this.transcribeBtn.classList.add('is-pressed');
+    });
+
+    const releaseTranscribe = (e: PointerEvent) => {
+      if (e.pointerId !== this.transcribePointerId) return;
+      e.preventDefault();
+      this.transcribePointerId = null;
+      this.transcribeHeld = false;
+      this.transcribeBtn.classList.remove('is-pressed');
+    };
+    this.transcribeBtn.addEventListener('pointerup', releaseTranscribe);
+    this.transcribeBtn.addEventListener('pointercancel', releaseTranscribe);
   }
 
   private safeSetCapture(el: Element, pointerId: number): void {
@@ -292,14 +317,12 @@ export class MobileControls {
       const absDx = Math.abs(rawDx);
       const absDy = Math.abs(rawDy);
 
-      // Clear vertical intent when tilted > 35° vertically
       if (absDy > absDx * TAN_VERTICAL_THRESHOLD) {
         this.aimY = rawDy < 0 ? 1 : -1;
       } else {
         this.aimY = 0;
       }
 
-      // Crisp horizontal movement while allowing straight-up / straight-down stationary aims
       if (absDx > maxRadius * 0.20 && absDx > absDy * 0.25) {
         this.moveX = rawDx > 0 ? 1 : -1;
       } else {
@@ -329,10 +352,13 @@ export class MobileControls {
     this.jumpPointerId = null;
     this.slashPointerId = null;
     this.dashPointerId = null;
+    this.transcribePointerId = null;
     this.jumpHeld = false;
+    this.transcribeHeld = false;
     this.jumpBtn.classList.remove('is-pressed');
     this.slashBtn.classList.remove('is-pressed');
     this.dashBtn.classList.remove('is-pressed');
+    this.transcribeBtn.classList.remove('is-pressed');
     this.resetStick();
   }
 
@@ -345,6 +371,7 @@ export class MobileControls {
       jumpJustReleased: this.queuedJumpRelease,
       slashJustPressed: this.queuedSlashPress,
       dashJustPressed: this.queuedDashPress,
+      transcribeHeld: this.transcribeHeld,
     };
 
     this.queuedJumpPress = false;
