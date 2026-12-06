@@ -126,7 +126,7 @@ export function CisternScene() {
       <color attach="background" args={['#1c2733']} />
       <fogExp2 attach="fog" args={['#1c2733', 0.048]} />
 
-      <PerspectiveCamera makeDefault position={[0.62, 1.28, 2.52]} fov={42} near={0.05} far={60} />
+      <PerspectiveCamera makeDefault position={[0.68, 1.28, 2.68]} fov={42} near={0.05} far={60} />
       <CameraRig />
 
       {/* Atmospheric gothic cistern lighting */}

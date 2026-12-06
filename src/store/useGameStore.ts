@@ -1,12 +1,12 @@
 import { create } from 'zustand';
 
-export type AnimState = 'Idle' | 'Walk' | 'Dash' | 'Slash';
+export type AnimState = 'Idle' | 'Walk' | 'Dash' | 'Slash' | 'Heavy 2H';
 
 export type CameraPresetKey =
   | 'Knees-Head'
   | 'Full Body'
   | 'Mask'
-  | 'Stylus Grip'
+  | 'Spear Grip'
   | 'Cloak Back'
   | 'Side Profile';
 
@@ -22,48 +22,47 @@ export interface CameraPresetConfig {
 export const CAMERA_PRESETS: Record<CameraPresetKey, CameraPresetConfig> = {
   'Knees-Head': {
     label: 'Knees-Head',
-    position: [0.62, 1.28, 2.52],
-    target: [0.0, 1.08, 0.0],
+    position: [0.68, 1.28, 2.68],
+    target: [0.06, 1.10, 0.0],
     fov: 42,
   },
   'Full Body': {
     label: 'Full Body',
-    position: [0.78, 1.06, 3.62],
-    target: [0.0, 0.76, 0.0],
+    position: [0.82, 1.08, 3.68],
+    target: [0.06, 0.80, 0.0],
     fov: 42,
   },
   Mask: {
     label: 'Mask',
-    position: [0.24, 1.58, 0.80],
-    target: [0.0, 1.46, 0.02],
+    position: [0.22, 1.56, 0.86],
+    target: [-0.04, 1.44, 0.08],
     fov: 35,
   },
-  'Stylus Grip': {
-    label: 'Stylus Grip',
-    position: [-0.90, 1.06, 0.56],
-    target: [-0.38, 0.95, 0.04],
-    fov: 32,
+  'Spear Grip': {
+    label: 'Spear Grip',
+    position: [-0.66, 1.02, 0.90],
+    target: [-0.14, 0.92, 0.14],
+    fov: 34,
   },
   'Cloak Back': {
     label: 'Cloak Back',
-    position: [0.58, 1.24, -2.28],
-    target: [0.0, 0.98, -0.04],
+    position: [0.64, 1.24, -2.42],
+    target: [0.08, 1.00, -0.04],
     fov: 42,
   },
   'Side Profile': {
     label: 'Side Profile',
-    position: [-2.35, 1.18, 0.14],
-    target: [0.0, 0.96, 0.02],
+    position: [-2.42, 1.16, 0.18],
+    target: [0.0, 0.96, 0.04],
     fov: 42,
   },
 };
 
 export interface Box3Diagnostics {
   baseSize: [number, number, number];
-  cloakSize: [number, number, number];
-  stylusSize: [number, number, number];
-  cloakScale: number;
-  stylusScale: number;
+  spearSize: [number, number, number];
+  spearScale: number;
+  cloakJoints: number;
 }
 
 interface GameStoreState {
@@ -74,15 +73,13 @@ interface GameStoreState {
   levitationEnabled: boolean;
   slashDirection: SlashDirection;
   slashTriggerId: number;
-  facing: 1 | -1;
   box3Report: Box3Diagnostics | null;
   setAnimState: (state: AnimState) => void;
-  triggerSlash: (dir?: SlashDirection) => void;
+  triggerSlash: (dir?: SlashDirection, heavy?: boolean) => void;
   setCameraPreset: (preset: CameraPresetKey) => void;
   resetCamera: () => void;
   setWindIntensity: (wind: number) => void;
   toggleLevitation: () => void;
-  setFacing: (facing: 1 | -1) => void;
   setBox3Report: (report: Box3Diagnostics) => void;
 }
 
@@ -94,18 +91,20 @@ export const useGameStore = create<GameStoreState>((set) => ({
   levitationEnabled: true,
   slashDirection: 'Right',
   slashTriggerId: 0,
-  facing: 1,
   box3Report: null,
 
   setAnimState: (animState) =>
     set((s) => ({
       animState,
-      slashTriggerId: animState === 'Slash' ? s.slashTriggerId + 1 : s.slashTriggerId,
+      slashTriggerId:
+        animState === 'Slash' || animState === 'Heavy 2H'
+          ? s.slashTriggerId + 1
+          : s.slashTriggerId,
     })),
 
-  triggerSlash: (dir) =>
+  triggerSlash: (dir, heavy = false) =>
     set((s) => ({
-      animState: 'Slash',
+      animState: heavy ? 'Heavy 2H' : 'Slash',
       slashDirection: dir ?? s.slashDirection,
       slashTriggerId: s.slashTriggerId + 1,
     })),
@@ -127,8 +126,6 @@ export const useGameStore = create<GameStoreState>((set) => ({
 
   toggleLevitation: () =>
     set((s) => ({ levitationEnabled: !s.levitationEnabled })),
-
-  setFacing: (facing) => set({ facing }),
 
   setBox3Report: (box3Report) => set({ box3Report }),
 }));

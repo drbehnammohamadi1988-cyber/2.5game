@@ -6,18 +6,19 @@ import {
   type SlashDirection,
 } from '../store/useGameStore';
 
-const ANIM_OPTIONS: { key: AnimState; hint: string }[] = [
-  { key: 'Idle', hint: '1' },
-  { key: 'Walk', hint: '2' },
-  { key: 'Dash', hint: '3' },
-  { key: 'Slash', hint: '4' },
+const ANIM_OPTIONS: { key: AnimState; label: string }[] = [
+  { key: 'Idle', label: 'Idle (1)' },
+  { key: 'Walk', label: 'Walk (2)' },
+  { key: 'Dash', label: 'Dash (3)' },
+  { key: 'Slash', label: 'Slash (4)' },
+  { key: 'Heavy 2H', label: 'Heavy 2H (5)' },
 ];
 
 const CAMERA_OPTIONS: CameraPresetKey[] = [
   'Knees-Head',
   'Full Body',
   'Mask',
-  'Stylus Grip',
+  'Spear Grip',
   'Cloak Back',
   'Side Profile',
 ];
@@ -51,12 +52,13 @@ export function InspectorHUD() {
       if (k === '1') setAnimState('Idle');
       else if (k === '2') setAnimState('Walk');
       else if (k === '3') setAnimState('Dash');
-      else if (k === '4' || k === 'j' || k === 'x') triggerSlash();
+      else if (k === '4' || k === 'j') triggerSlash(undefined, false);
+      else if (k === '5' || k === 'x' || k === 'k') triggerSlash(undefined, true);
       else if (k === 'r') resetCamera();
-      else if (k === 'arrowup' || k === 'w') triggerSlash('Up');
-      else if (k === 'arrowdown' || k === 's') triggerSlash('Down');
-      else if (k === 'arrowleft' || k === 'a') triggerSlash('Left');
-      else if (k === 'arrowright' || k === 'd') triggerSlash('Right');
+      else if (k === 'arrowup' || k === 'w') triggerSlash('Up', false);
+      else if (k === 'arrowdown' || k === 's') triggerSlash('Down', false);
+      else if (k === 'arrowleft' || k === 'a') triggerSlash('Left', false);
+      else if (k === 'arrowright' || k === 'd') triggerSlash('Right', false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -65,7 +67,7 @@ export function InspectorHUD() {
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-3 sm:p-4 font-mono">
       {/* Top Status Strip */}
-      <header className="flex flex-col gap-2 max-w-md mx-auto w-full">
+      <header className="flex flex-col gap-2 max-w-lg mx-auto w-full">
         <div className="flex items-center justify-between gap-2">
           <div className="pointer-events-auto rounded-lg border border-[#e5b84b]/60 bg-[#0d1219]/85 px-3 py-1.5 backdrop-blur-md shadow-lg">
             <span className="font-serif text-sm tracking-[0.2em] font-semibold text-[#f3ece0]">
@@ -84,24 +86,24 @@ export function InspectorHUD() {
 
         <div className="pointer-events-auto rounded-lg border border-white/12 bg-[#0d1219]/80 px-3 py-1.5 text-[11px] text-[#b4bcc8] text-center backdrop-blur-md">
           {box3Report
-            ? `3/3 GLBs Ready · Cloak ${box3Report.cloakScale.toFixed(2)}x · Orbit / Zoom / Animate`
-            : 'Loading 3D Modular Character Rig...'}
+            ? `2/2 GLBs Rigged (${box3Report.cloakJoints} Joints) · Separated Cloth Cloak · Orbit / Animate`
+            : 'Loading Re-Rigged Character & Calligraphy Spear...'}
         </div>
       </header>
 
       {/* Bottom Compact Control Dock */}
-      <footer className="pointer-events-auto max-w-md mx-auto w-full rounded-xl border border-white/15 bg-[#0d1219]/84 px-2.5 py-2 backdrop-blur-md shadow-2xl space-y-1.5">
+      <footer className="pointer-events-auto max-w-lg mx-auto w-full rounded-xl border border-white/15 bg-[#0d1219]/84 px-2.5 py-2 backdrop-blur-md shadow-2xl space-y-1.5">
         {/* Animation Row */}
         <div>
           <div className="mb-1 flex items-center justify-between text-[10px] tracking-[0.16em] text-[#8f99a8]">
-            <span>ANIMATION</span>
+            <span>ANIMATION &amp; COMBAT</span>
             {animState === 'Slash' && (
               <div className="flex items-center gap-1">
                 {SLASH_DIRS.map((d) => (
                   <button
                     key={d.key}
                     type="button"
-                    onClick={() => triggerSlash(d.key)}
+                    onClick={() => triggerSlash(d.key, false)}
                     className={`rounded px-1.5 py-0.5 text-[10px] border transition-colors cursor-pointer ${
                       slashDirection === d.key
                         ? 'border-[#e5b84b] text-[#e5b84b] bg-[#e5b84b]/10'
@@ -114,7 +116,7 @@ export function InspectorHUD() {
               </div>
             )}
           </div>
-          <div className="grid grid-cols-4 gap-1.5">
+          <div className="grid grid-cols-5 gap-1">
             {ANIM_OPTIONS.map((opt) => {
               const active = animState === opt.key;
               return (
@@ -123,15 +125,19 @@ export function InspectorHUD() {
                   type="button"
                   data-anim={opt.key}
                   onClick={() =>
-                    opt.key === 'Slash' ? triggerSlash() : setAnimState(opt.key)
+                    opt.key === 'Slash'
+                      ? triggerSlash(undefined, false)
+                      : opt.key === 'Heavy 2H'
+                        ? triggerSlash(undefined, true)
+                        : setAnimState(opt.key)
                   }
-                  className={`rounded-md border px-2 py-1.5 text-xs transition-all cursor-pointer ${
+                  className={`rounded-md border px-1.5 py-1.5 text-[11px] transition-all cursor-pointer truncate ${
                     active
-                      ? 'border-[#e5b84b] bg-[#e5b84b]/12 text-[#f7dca0] shadow-[0_0_10px_rgba(229,184,75,0.2)]'
+                      ? 'border-[#e5b84b] bg-[#e5b84b]/15 text-[#f7dca0] shadow-[0_0_10px_rgba(229,184,75,0.22)]'
                       : 'border-white/15 bg-white/[0.03] text-[#d5dce6] hover:border-white/35'
                   }`}
                 >
-                  {opt.key} ({opt.hint})
+                  {opt.label}
                 </button>
               );
             })}
@@ -193,7 +199,7 @@ export function InspectorHUD() {
         </div>
 
         <p className="text-[10px] text-[#7c8797] text-center">
-          Drag: Orbit 360° · Scroll/Pinch: Zoom · Right-Drag: Pan · R: Reset
+          Drag: Orbit 360° · Scroll/Pinch: Zoom · Keys 1–5 / J / K · R: Reset
         </p>
       </footer>
     </div>
