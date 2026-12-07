@@ -1,131 +1,85 @@
 import { create } from 'zustand';
 
-export type AnimState = 'Idle' | 'Walk' | 'Dash' | 'Slash' | 'Heavy 2H';
+export type LocomotionAnim = 'Idle' | 'Walk' | 'Run' | 'Jump' | 'Dash';
+export type LocomotionMode = 'Auto' | LocomotionAnim;
+export type GaitMode = 'Walk' | 'Run';
 
-export type CameraPresetKey =
-  | 'Knees-Head'
-  | 'Full Body'
-  | 'Mask'
-  | 'Spear Grip'
-  | 'Cloak Back'
-  | 'Side Profile';
+export const MIN_ZOOM_DIST = 2.6;
+export const MAX_ZOOM_DIST = 15.0;
+export const DEFAULT_ZOOM_DIST = 7.4;
 
-export type SlashDirection = 'Right' | 'Left' | 'Up' | 'Down';
-
-export interface CameraPresetConfig {
-  label: CameraPresetKey;
-  position: [number, number, number];
-  target: [number, number, number];
-  fov: number;
-}
-
-export const CAMERA_PRESETS: Record<CameraPresetKey, CameraPresetConfig> = {
-  'Knees-Head': {
-    label: 'Knees-Head',
-    position: [0.68, 1.28, 2.68],
-    target: [0.06, 1.10, 0.0],
-    fov: 42,
-  },
-  'Full Body': {
-    label: 'Full Body',
-    position: [0.82, 1.08, 3.68],
-    target: [0.06, 0.80, 0.0],
-    fov: 42,
-  },
-  Mask: {
-    label: 'Mask',
-    position: [0.22, 1.56, 0.86],
-    target: [-0.04, 1.44, 0.08],
-    fov: 35,
-  },
-  'Spear Grip': {
-    label: 'Spear Grip',
-    position: [-0.66, 1.02, 0.90],
-    target: [-0.14, 0.92, 0.14],
-    fov: 34,
-  },
-  'Cloak Back': {
-    label: 'Cloak Back',
-    position: [0.64, 1.24, -2.42],
-    target: [0.08, 1.00, -0.04],
-    fov: 42,
-  },
-  'Side Profile': {
-    label: 'Side Profile',
-    position: [-2.42, 1.16, 0.18],
-    target: [0.0, 0.96, 0.04],
-    fov: 42,
-  },
-};
-
-export interface Box3Diagnostics {
+export interface ModelDiagnostics {
   baseSize: [number, number, number];
-  spearSize: [number, number, number];
-  spearScale: number;
-  cloakJoints: number;
+  jointsCount: number;
 }
 
 interface GameStoreState {
-  animState: AnimState;
-  cameraPreset: CameraPresetKey;
-  cameraRequestVersion: number;
+  locomotionMode: LocomotionMode;
+  activeAnim: LocomotionAnim;
+  gaitMode: GaitMode;
+  cameraZoom: number;
+  cameraYawPeek: number;
+  cameraPitchPeek: number;
   windIntensity: number;
-  levitationEnabled: boolean;
-  slashDirection: SlashDirection;
-  slashTriggerId: number;
-  box3Report: Box3Diagnostics | null;
-  setAnimState: (state: AnimState) => void;
-  triggerSlash: (dir?: SlashDirection, heavy?: boolean) => void;
-  setCameraPreset: (preset: CameraPresetKey) => void;
-  resetCamera: () => void;
+  diagnostics: ModelDiagnostics | null;
+  playerPos: [number, number];
+
+  setLocomotionMode: (mode: LocomotionMode) => void;
+  setActiveAnim: (anim: LocomotionAnim) => void;
+  setGaitMode: (gait: GaitMode) => void;
+  toggleGaitMode: () => void;
+  setCameraZoom: (zoom: number) => void;
+  adjustCameraZoom: (delta: number) => void;
+  setCameraPeek: (yaw: number, pitch: number) => void;
+  resetCameraView: () => void;
   setWindIntensity: (wind: number) => void;
-  toggleLevitation: () => void;
-  setBox3Report: (report: Box3Diagnostics) => void;
+  setDiagnostics: (diag: ModelDiagnostics) => void;
+  setPlayerPos: (x: number, y: number) => void;
 }
 
 export const useGameStore = create<GameStoreState>((set) => ({
-  animState: 'Idle',
-  cameraPreset: 'Knees-Head',
-  cameraRequestVersion: 1,
+  locomotionMode: 'Auto',
+  activeAnim: 'Idle',
+  gaitMode: 'Run',
+  cameraZoom: DEFAULT_ZOOM_DIST,
+  cameraYawPeek: 0.0,
+  cameraPitchPeek: 0.0,
   windIntensity: 1.0,
-  levitationEnabled: true,
-  slashDirection: 'Right',
-  slashTriggerId: 0,
-  box3Report: null,
+  diagnostics: null,
+  playerPos: [-2.0, 0.0],
 
-  setAnimState: (animState) =>
+  setLocomotionMode: (locomotionMode) => set({ locomotionMode }),
+  setActiveAnim: (activeAnim) => set({ activeAnim }),
+  setGaitMode: (gaitMode) => set({ gaitMode }),
+  toggleGaitMode: () =>
+    set((s) => ({ gaitMode: s.gaitMode === 'Run' ? 'Walk' : 'Run' })),
+
+  setCameraZoom: (zoom) =>
+    set({
+      cameraZoom: Math.max(MIN_ZOOM_DIST, Math.min(MAX_ZOOM_DIST, zoom)),
+    }),
+
+  adjustCameraZoom: (delta) =>
     set((s) => ({
-      animState,
-      slashTriggerId:
-        animState === 'Slash' || animState === 'Heavy 2H'
-          ? s.slashTriggerId + 1
-          : s.slashTriggerId,
+      cameraZoom: Math.max(MIN_ZOOM_DIST, Math.min(MAX_ZOOM_DIST, s.cameraZoom + delta)),
     })),
 
-  triggerSlash: (dir, heavy = false) =>
-    set((s) => ({
-      animState: heavy ? 'Heavy 2H' : 'Slash',
-      slashDirection: dir ?? s.slashDirection,
-      slashTriggerId: s.slashTriggerId + 1,
-    })),
+  setCameraPeek: (yaw, pitch) =>
+    set({
+      cameraYawPeek: Math.max(-0.75, Math.min(0.75, yaw)),
+      cameraPitchPeek: Math.max(-0.32, Math.min(0.45, pitch)),
+    }),
 
-  setCameraPreset: (cameraPreset) =>
-    set((s) => ({
-      cameraPreset,
-      cameraRequestVersion: s.cameraRequestVersion + 1,
-    })),
-
-  resetCamera: () =>
-    set((s) => ({
-      cameraPreset: 'Knees-Head',
-      cameraRequestVersion: s.cameraRequestVersion + 1,
-    })),
+  resetCameraView: () =>
+    set({
+      cameraZoom: DEFAULT_ZOOM_DIST,
+      cameraYawPeek: 0.0,
+      cameraPitchPeek: 0.0,
+    }),
 
   setWindIntensity: (windIntensity) =>
-    set({ windIntensity: Math.max(0, Math.min(3, windIntensity)) }),
+    set({ windIntensity: Math.max(0, Math.min(2.5, windIntensity)) }),
 
-  toggleLevitation: () =>
-    set((s) => ({ levitationEnabled: !s.levitationEnabled })),
-
-  setBox3Report: (box3Report) => set({ box3Report }),
+  setDiagnostics: (diagnostics) => set({ diagnostics }),
+  setPlayerPos: (x, y) => set({ playerPos: [x, y] }),
 }));
