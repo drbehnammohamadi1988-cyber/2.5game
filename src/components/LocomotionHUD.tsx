@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import {
   locomotionInput,
   releaseJumpInput,
+  triggerAttackInput,
   triggerDashInput,
   triggerJumpInput,
 } from '../input/locomotionInput';
@@ -10,6 +11,7 @@ import {
   MIN_ZOOM_DIST,
   useGameStore,
   type LocomotionMode,
+  type SlashDirection,
 } from '../store/useGameStore';
 
 const MODE_BUTTONS: { key: LocomotionMode; label: string }[] = [
@@ -19,18 +21,28 @@ const MODE_BUTTONS: { key: LocomotionMode; label: string }[] = [
   { key: 'Run', label: 'Run' },
   { key: 'Jump', label: 'Jump' },
   { key: 'Dash', label: 'Dash' },
+  { key: 'Slash', label: 'Slash' },
+];
+
+const SLASH_DIRS: { key: SlashDirection; label: string }[] = [
+  { key: 'Right', label: 'R' },
+  { key: 'Left', label: 'L' },
+  { key: 'Up', label: 'Up' },
+  { key: 'Down', label: 'Dn' },
 ];
 
 export function LocomotionHUD() {
   const locomotionMode = useGameStore((s) => s.locomotionMode);
   const activeAnim = useGameStore((s) => s.activeAnim);
   const gaitMode = useGameStore((s) => s.gaitMode);
+  const slashDirection = useGameStore((s) => s.slashDirection);
   const cameraZoom = useGameStore((s) => s.cameraZoom);
   const windIntensity = useGameStore((s) => s.windIntensity);
   const diagnostics = useGameStore((s) => s.diagnostics);
 
   const setLocomotionMode = useGameStore((s) => s.setLocomotionMode);
   const toggleGaitMode = useGameStore((s) => s.toggleGaitMode);
+  const triggerPreviewSlash = useGameStore((s) => s.triggerPreviewSlash);
   const setCameraZoom = useGameStore((s) => s.setCameraZoom);
   const adjustCameraZoom = useGameStore((s) => s.adjustCameraZoom);
   const resetCameraView = useGameStore((s) => s.resetCameraView);
@@ -43,12 +55,16 @@ export function LocomotionHUD() {
 
       if (k === 'a' || k === 'arrowleft') locomotionInput.left = true;
       else if (k === 'd' || k === 'arrowright') locomotionInput.right = true;
+      else if (k === 's' || k === 'arrowdown') locomotionInput.down = true;
       else if (k === 'alt') locomotionInput.walkHold = true;
       else if (k === ' ' || k === 'w' || k === 'arrowup') {
+        if (k === 'w' || k === 'arrowup') locomotionInput.up = true;
         if (!e.repeat) triggerJumpInput();
         e.preventDefault();
       } else if (k === 'shift' || k === 'c') {
         if (!e.repeat) triggerDashInput();
+      } else if (k === 'j' || k === 'z' || k === 'enter') {
+        if (!e.repeat) triggerAttackInput();
       } else if (k === 'g') {
         toggleGaitMode();
       } else if (k === 'r') {
@@ -63,19 +79,25 @@ export function LocomotionHUD() {
       else if (k === '3') setLocomotionMode('Run');
       else if (k === '4') setLocomotionMode('Jump');
       else if (k === '5') setLocomotionMode('Dash');
+      else if (k === '6') setLocomotionMode('Slash');
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
       if (k === 'a' || k === 'arrowleft') locomotionInput.left = false;
       else if (k === 'd' || k === 'arrowright') locomotionInput.right = false;
-      else if (k === 'alt') locomotionInput.walkHold = false;
-      else if (k === ' ' || k === 'w' || k === 'arrowup') releaseJumpInput();
+      else if (k === 's' || k === 'arrowdown') locomotionInput.down = false;
+      else if (k === ' ' || k === 'w' || k === 'arrowup') {
+        if (k === 'w' || k === 'arrowup') locomotionInput.up = false;
+        releaseJumpInput();
+      } else if (k === 'alt') locomotionInput.walkHold = false;
     };
 
     const onBlur = () => {
       locomotionInput.left = false;
       locomotionInput.right = false;
+      locomotionInput.up = false;
+      locomotionInput.down = false;
       locomotionInput.walkHold = false;
       locomotionInput.jumpHeld = false;
     };
@@ -119,9 +141,8 @@ export function LocomotionHUD() {
           </button>
         </div>
 
-        {/* Right: 2.5D Zoom Back & Forth Control + Locomotion Test Strip */}
+        {/* Right: 2.5D Zoom Back & Forth Control + Locomotion/Combat Mode Strip */}
         <div className="pointer-events-auto flex flex-col items-end gap-1.5">
-          {/* 2.5D Zoom Slider (- wide on left, + close on right) */}
           <div className="flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0d1219]/82 px-2.5 py-1.5 backdrop-blur-md shadow-lg">
             <span className="text-[10px] tracking-[0.12em] text-[#9aa5b5]">2.5D ZOOM</span>
             <button
@@ -168,7 +189,6 @@ export function LocomotionHUD() {
             </button>
           </div>
 
-          {/* Compact Pure Locomotion Mode Selector + Scarf/Cloth Wind */}
           <div className="flex flex-wrap items-center justify-end gap-1 rounded-lg border border-white/15 bg-[#0d1219]/82 px-2 py-1 backdrop-blur-md">
             {MODE_BUTTONS.map((m) => {
               const active = locomotionMode === m.key;
@@ -202,12 +222,32 @@ export function LocomotionHUD() {
               />
             </div>
           </div>
+
+          {locomotionMode === 'Slash' && (
+            <div className="flex items-center gap-1 rounded-lg border border-[#e5b84b]/35 bg-[#0d1219]/85 px-2 py-1 backdrop-blur-md">
+              <span className="text-[10px] text-[#e5b84b]/85 mr-1">ARC</span>
+              {SLASH_DIRS.map((d) => (
+                <button
+                  key={d.key}
+                  type="button"
+                  data-slash-dir={d.key}
+                  onClick={() => triggerPreviewSlash(d.key)}
+                  className={`rounded px-1.5 py-0.5 text-[10px] border cursor-pointer ${
+                    slashDirection === d.key
+                      ? 'border-[#e5b84b] bg-[#e5b84b]/20 text-[#f7dca0]'
+                      : 'border-white/12 text-[#b9c2cf] hover:border-white/35'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </header>
 
       {/* Bottom Minimal Controls (Touch buttons on mobile + ultra-slim hint on desktop) */}
       <footer className="flex items-end justify-between gap-2">
-        {/* Touch / Quick Directional Pad (compact bottom-left) */}
         <div className="pointer-events-auto flex items-center gap-2 sm:hidden">
           <button
             type="button"
@@ -241,17 +281,22 @@ export function LocomotionHUD() {
           </button>
         </div>
 
-        {/* Desktop Minimal Legend (centered at bottom edge) */}
         <div className="hidden sm:flex mx-auto rounded-lg border border-white/12 bg-[#0d1219]/72 px-3 py-1 text-[10px] text-[#8f99a8] backdrop-blur-md">
-          A / D: Move · G: Walk / Run · Space / W: Jump · Shift / C: Dash · Wheel / Drag: 2.5D Zoom &amp; Angle · R: Reset
+          A / D: Move · G: Walk / Run · Space / W: Jump · Shift / C: Dash · J / Z: Slash (↑/↓ Aim) · Wheel / Drag: 2.5D Zoom &amp; Angle
         </div>
 
-        {/* Touch Jump & Dash Buttons (compact bottom-right, strictly NO Slash/Action) */}
-        <div className="pointer-events-auto flex items-center gap-2 sm:hidden">
+        <div className="pointer-events-auto flex items-center gap-1.5 sm:hidden">
+          <button
+            type="button"
+            onPointerDown={triggerAttackInput}
+            className="h-12 px-3 rounded-full border border-[#e5b84b]/65 bg-[#0d1219]/80 text-xs text-[#f7dca0] active:bg-[#e5b84b]/25 backdrop-blur-md"
+          >
+            SLASH
+          </button>
           <button
             type="button"
             onPointerDown={triggerDashInput}
-            className="h-12 px-3.5 rounded-full border border-white/25 bg-[#0d1219]/75 text-xs text-[#dfd7c7] active:border-[#e5b84b] backdrop-blur-md"
+            className="h-12 px-3 rounded-full border border-white/25 bg-[#0d1219]/75 text-xs text-[#dfd7c7] active:border-[#e5b84b] backdrop-blur-md"
           >
             DASH
           </button>
@@ -260,7 +305,7 @@ export function LocomotionHUD() {
             onPointerDown={triggerJumpInput}
             onPointerUp={releaseJumpInput}
             onPointerCancel={releaseJumpInput}
-            className="h-12 px-4 rounded-full border border-[#e5b84b]/60 bg-[#0d1219]/80 text-xs text-[#f7dca0] active:bg-[#e5b84b]/20 backdrop-blur-md"
+            className="h-12 px-3.5 rounded-full border border-[#e5b84b]/60 bg-[#0d1219]/80 text-xs text-[#f7dca0] active:bg-[#e5b84b]/20 backdrop-blur-md"
           >
             JUMP
           </button>
